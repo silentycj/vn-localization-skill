@@ -31,7 +31,7 @@
 vn-localization/
 ├── SKILL.md                         # 技能主入口、核心不变量与 6 步工作流说明
 ├── README.md                        # 仓库说明文档与版本概要
-├── CHANGELOG.md                     # 版本迭代记录（v1.0.0 -> v1.2.4）
+├── CHANGELOG.md                     # 版本迭代记录（v1.0.0 -> v1.2.5）
 ├── references/
 │   ├── multi_engine_guide.md        # 13 类主流 Galgame 引擎解包/注入/字体/UI 通用对照表
 │   └── engine_and_patching.md       # 工具参数、GalTransl 词表规范、PE/字体/存档/对话框 Hook 与防死循环打包细节
@@ -49,6 +49,7 @@ vn-localization/
 
 ## 版本迭代概要（详见 [CHANGELOG.md](./CHANGELOG.md)）
 
+- **v1.2.5 (2026-12-01)**：修复 Windows 多线程写 `key_quota_state.json` 偶发 `WinError 5` 拒绝访问问题；扩展 `audit_scripts.py` 对 `work/<title>/gt_project` 目录结构的完整 `.a0` 二进制审计支持；补充按长度/限流压力动态调节 `thinkingLevel`（`HIGH/MEDIUM/LOW`）与并发数、正篇优先拆分+回想记忆库双向找回，以及 Windows GUI 实机验证 `BypassSandbox` 规避 `Illegal System DLL Relocation` 的说明。
 - **v1.2.2 (2026-11-22)**：新增 CSystem 追加篇（`append.ini` / `.dat` + `.app`）提取与幂等回封脚本 `csystem_append.py`；补充主篇与追加篇统一 `sjis_ext.bin` 生成规范、192 导出全量 `winmm.dll` 代理（规避 `D3DXCreateFontIndirect FALSE` 与 `0xc0000142`）以及 `TextOutA`/`SetDlgItemTextA`/`SendMessageA` + `#32770` `ShowWindow` 对话框全控件汉化方案。
 - **v1.2.1 (2026-11-20)**：新增 240 行智能合批、紧凑 `idx\tspeaker\tmessage` 载荷与按批词表过滤、自然拟声词与官能描写保真规范，以及逐行 `REFUSAL_RE` 防拒翻覆盖保护。
 - **v1.2.0 (2026-11-20)**：新增 AI Studio 逐 Key / 按 Project 共享池额度管理器 `key_quota_manager.py`（`00:00 PT` 自动清零、60s RPM/TPM 滑窗、`--reserve`/`--cap`、零损耗 `check-models` 与分块预分配 `plan`）；补充 Save/Load 存档屏 `DrawTextA`/`DrawTextExA`/`ExtTextOutA` + `sjis_ext.bin` 解码防乱码方案、特典衍生版 EXE VA 复核与第三方补丁冲突规范；升级 `audit_scripts.py` 对 `work_*` 变体与 `[・・・/...]` 着重号注音残留的检测。

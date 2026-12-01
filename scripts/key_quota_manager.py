@@ -477,9 +477,22 @@ class QuotaManager:
         if not self.state_path:
             return
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(self.state, ensure_ascii=False, indent=2)
         tmp = self.state_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.state, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, self.state_path)
+        tmp.write_text(payload, encoding="utf-8")
+        for attempt in range(5):
+            try:
+                os.replace(tmp, self.state_path)
+                return
+            except PermissionError:
+                if attempt < 4:
+                    time.sleep(0.05 * (attempt + 1))
+                else:
+                    self.state_path.write_text(payload, encoding="utf-8")
+                    try:
+                        tmp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
     def _effective_budget(self, krec: dict[str, Any], mrec: dict[str, Any], pool_id: str) -> dict[str, Any]:
         rpd = int(mrec.get("rpd", 20))

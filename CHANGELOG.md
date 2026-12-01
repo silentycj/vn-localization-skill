@@ -4,6 +4,19 @@ All notable changes to the **vn-localization** skill are documented in this file
 
 ---
 
+## [1.2.5] - 2026-12-01
+
+### Fixed & Improved
+- **Windows Quota State Atomic Replace Retry** ([`scripts/key_quota_manager.py`](./scripts/key_quota_manager.py)):
+  - Added retry-with-backoff on `PermissionError` (`[WinError 5]`) during `os.replace(tmp, state_path)` in `_save_unlocked` (with direct-write fallback), preventing transient Windows file-lock races from aborting API waves or split retries.
+- **Standalone `work/<title>` Layout Support in Script Audit** ([`scripts/audit_scripts.py`](./scripts/audit_scripts.py)):
+  - Extended `resolve_paths` and `find_csystem_arc` to resolve `work/<title>/gt_project` and `work/CSystemArc.exe` directly so full 185-file `.a0` binary audits run cleanly on multi-title workspaces (e.g., *Shin Inyouchuu Bonus Scenario 1*).
+- **Dynamic Thinking-Level & Main-First Recall Retry Guidance** ([`SKILL.md`](./SKILL.md), [`README.md`](./README.md)):
+  - Documented stepping down `thinkingLevel` (`HIGH -> MEDIUM -> LOW`) and `concurrency` (`4 -> 2 -> 1`) under free-tier `429 (RPM/TPM)` pressure and for `sub_size <= 20` split retries.
+  - Documented main-story-first split-retry ordering paired with `sync_recall_tm.py --recover-blocked` before and after recall retries, plus launching Windows GUI verification tests with `BypassSandbox: true` to avoid AppContainer `Illegal System DLL Relocation` errors.
+
+---
+
 ## [1.2.4] - 2026-11-24
 
 ### Added & Documented

@@ -34,12 +34,16 @@ def resolve_paths(target: str | None) -> tuple[Path, Path]:
         if (p / "manifest.json").exists():
             root = p.parent.parent if p.parent.name.startswith("work") else p
             return root, p
+        if (p / "gt_project" / "manifest.json").exists():
+            return p, p / "gt_project"
         if (p / "work" / "gt_project" / "manifest.json").exists():
             return p, p / "work" / "gt_project"
     cwd = Path.cwd().resolve()
     if (cwd / "manifest.json").exists():
         root = cwd.parent.parent if cwd.parent.name.startswith("work") else cwd
         return root, cwd
+    if (cwd / "gt_project" / "manifest.json").exists():
+        return cwd, cwd / "gt_project"
     if (cwd / "work" / "gt_project" / "manifest.json").exists():
         return cwd, cwd / "work" / "gt_project"
     for cand in sorted(cwd.glob("*/work/gt_project/manifest.json")):
@@ -167,14 +171,28 @@ def audit_json(gp: Path) -> tuple[int, int]:
     return errors, warnings
 
 
-def audit_scripts(game_root: Path, gp: Path, orig_dir: Path, portable_dir: Path, unpack: bool) -> int:
+def find_csystem_arc(game_root: Path, gp: Path) -> Path | None:
+    for cand in (
+        game_root / "tools" / "CSystemArc.exe",
+        gp.parent.parent / "CSystemArc.exe",
+        Path.cwd().resolve() / "work" / "CSystemArc.exe",
+        Path.cwd().resolve() / "tools" / "CSystemArc.exe",
+    ):
+        if cand.exists():
+            return cand
+    return None
+
+
+def audit_scripts(game_root: Path, gp: Path, orig_dir: Path, portable_dir: Path, unpack: bool, arc_exe: Path | None = None) -> int:
     gt_out = gp / "gt_output"
     translated_stems = {p.stem for p in gt_out.glob("*.json")}
     translated_files = {f"{s}.a0" for s in translated_stems}
 
     tmp_dir: Path | None = None
     if unpack:
-        arc_exe = game_root / "tools" / "CSystemArc.exe"
+        arc_exe = arc_exe or find_csystem_arc(game_root, gp)
+        if not arc_exe:
+            raise FileNotFoundError("CSystemArc.exe not found")
         arc01 = portable_dir / "Arc01.dat"
         arc04 = portable_dir / "Arc04.dat"
         tmp_dir = Path(tempfile.mkdtemp(prefix="vn_script_audit_"))
@@ -286,8 +304,9 @@ def main() -> None:
         portable_dir = matched[0] if matched else (cands[0] if len(cands) == 1 else Path("__none__"))
 
     has_csystem_scripts = orig_dir.exists() and any(orig_dir.glob("*.a0"))
+    arc_exe = find_csystem_arc(game_root, gp)
     can_unpack = (
-        (game_root / "tools" / "CSystemArc.exe").exists()
+        arc_exe is not None
         and (portable_dir / "Arc01.dat").exists()
         and (portable_dir / "Arc04.dat").exists()
     )
@@ -295,7 +314,7 @@ def main() -> None:
         print("\n=== 2. Binary Script Audit ===\n  Skipped CSystem .a0 unpack audit (JSON-only mode or non-CSystem project layout).")
         s_err = 0
     else:
-        s_err = audit_scripts(game_root, gp, orig_dir, portable_dir, unpack=unpack)
+        s_err = audit_scripts(game_root, gp, orig_dir, portable_dir, unpack=unpack, arc_exe=arc_exe)
 
     if j_err + s_err > 0:
         sys.exit(1)
