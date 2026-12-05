@@ -31,7 +31,7 @@
 vn-localization/
 ├── SKILL.md                         # 技能主入口、核心不变量与 6 步工作流说明
 ├── README.md                        # 仓库说明文档与版本概要
-├── CHANGELOG.md                     # 版本迭代记录（v1.0.0 -> v1.2.5）
+├── CHANGELOG.md                     # 版本迭代记录（v1.0.0 -> v1.2.6）
 ├── references/
 │   ├── multi_engine_guide.md        # 13 类主流 Galgame 引擎解包/注入/字体/UI 通用对照表
 │   └── engine_and_patching.md       # 工具参数、GalTransl 词表规范、PE/字体/存档/对话框 Hook 与防死循环打包细节
@@ -49,6 +49,7 @@ vn-localization/
 
 ## 版本迭代概要（详见 [CHANGELOG.md](./CHANGELOG.md)）
 
+- **v1.2.6 (2026-12-05)**：沉淀 AlphaROM 磁盘加密 EXE 的运行期 `version.dll` 代理方案（RWX `.data`、`FF 25` 序言兼容、`EnumFontFamiliesExA` 首次调用打内存补丁、`ReadProcessMemory` 离线转储、中文路径禁全局 `kernel32` 代码页 Hook 与 `UiLocalizerThread`）；揭露并根治 TinkerBell/CSystem 四字段 `LangID` 反非日区低字节 `+13/+17` 乱码暗桩（直改读取点规避构造时序）；补充手写 x86 Hook 零崩溃清单（`iat_MultiByteToWideChar`、`>=0x80` 用 `disp32`、禁用手算短跳、`3B/39` 比较方向与 `TCM_INSERTITEMA` 栈偏移）；新增 `CSystemArc.exe` 禁接 PowerShell `Select-Object -First` 管道防截断、部分进度安全打包与外部 API 持续 429 空转熔断规范。
 - **v1.2.5 (2026-12-01)**：修复 Windows 多线程写 `key_quota_state.json` 偶发 `WinError 5` 拒绝访问问题；扩展 `audit_scripts.py` 对 `work/<title>/gt_project` 目录结构的完整 `.a0` 二进制审计支持；补充按长度/限流压力动态调节 `thinkingLevel`（`HIGH/MEDIUM/LOW`）与并发数、正篇优先拆分+回想记忆库双向找回，以及 Windows GUI 实机验证 `BypassSandbox` 规避 `Illegal System DLL Relocation` 的说明。
 - **v1.2.2 (2026-11-22)**：新增 CSystem 追加篇（`append.ini` / `.dat` + `.app`）提取与幂等回封脚本 `csystem_append.py`；补充主篇与追加篇统一 `sjis_ext.bin` 生成规范、192 导出全量 `winmm.dll` 代理（规避 `D3DXCreateFontIndirect FALSE` 与 `0xc0000142`）以及 `TextOutA`/`SetDlgItemTextA`/`SendMessageA` + `#32770` `ShowWindow` 对话框全控件汉化方案。
 - **v1.2.1 (2026-11-20)**：新增 240 行智能合批、紧凑 `idx\tspeaker\tmessage` 载荷与按批词表过滤、自然拟声词与官能描写保真规范，以及逐行 `REFUSAL_RE` 防拒翻覆盖保护。

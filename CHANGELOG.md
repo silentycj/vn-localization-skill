@@ -4,6 +4,21 @@ All notable changes to the **vn-localization** skill are documented in this file
 
 ---
 
+## [1.2.6] - 2026-12-05
+
+### Added & Documented
+- **AlphaROM / Disk-Encrypted CSystem Proxy Architecture** ([`SKILL.md`](./SKILL.md), [`references/engine_and_patching.md`](./references/engine_and_patching.md)):
+  - Documented building an RWX-`.data` (`0xE0000060`) complete-export 32-bit `version.dll` proxy for disk-encrypted EXEs (e.g. *Fuka no Nuregoku* `fuka.exe`), handling both 5-byte `8B FF 55 8B EC` and 6-byte `FF 25 [mem32]` (`user32!ShowWindow`) prologues, deferring in-memory `.text` patching to first `Hook_EnumFontFamiliesExA`, dumping decrypted `.text` once via `ReadProcessMemory` for offline analysis, using `UiLocalizerThread` for encrypted `.rsrc` title/menu localization, and avoiding global `kernel32` codepage hooks under Chinese folder paths.
+- **TinkerBell / CSystem 4-Field `LangID` Garble Trap** ([`SKILL.md`](./SKILL.md), [`references/engine_and_patching.md`](./references/engine_and_patching.md)):
+  - Documented the 4 anti-non-Japanese-locale struct fields (`[esi+0x8A4]`, `[esi+0x8A8]`, `[esi+0x8AC]`, `[esi+0xCFC]`) that inject a `+13 (0x0D)` low-byte XOR shift on Simplified Chinese Windows (`0x0804` vs `0x0411`), why constructor-only patching fails (constructors execute *before* `EnumFontFamiliesExA`, shifting the error from `+13` to `+17`), and the read-site patching solution (`0`, `0`, `1`, `-1 / 0xFF`).
+- **Hand-Assembled x86 Proxy Hook Zero-Crash Checklist** ([`references/engine_and_patching.md`](./references/engine_and_patching.md)):
+  - Documented 5 real runtime crash/rendering pitfalls: using PE-resolved `iat_MultiByteToWideChar` directly (preventing `call [0]`), mandatory `disp32` encoding for stack offsets `>= 0x80` and post-push offset verification (`ggo_call4x` `+0x84`, `TCM_INSERTITEMA` `hWnd` `+0x82C`), replacing raw `rel8` jumps with symbolic `a.jcc` labels, checking `3B` vs `39` `cmp` direction in 4×4 downsample loops (preventing blank glyphs), and handling `EM_REPLACESEL` / `SetDlgItemTextA` / `("?????", "取消")`.
+- **Unpack Piping Hazard, Partial-Build Safety & API 429 Stall Guard** ([`SKILL.md`](./SKILL.md), [`references/engine_and_patching.md`](./references/engine_and_patching.md), [`README.md`](./README.md)):
+  - Documented never piping `CSystemArc.exe unpack`/`pack` into PowerShell `Select-Object -First` (kills process mid-unpack, truncating `Arc04.dat` and causing `0xC0000417`).
+  - Documented skipping untouched JSON files during mid-translation partial builds and cancelling stuck external API waves when all keys spin on `Rate 429` with `0` completed chunks for 20–30 minutes (syncing recall TM, repacking, and waiting for `00:00 PT`).
+
+---
+
 ## [1.2.5] - 2026-12-01
 
 ### Fixed & Improved
