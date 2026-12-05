@@ -4,6 +4,14 @@ All notable changes to the **vn-localization** skill are documented in this file
 
 ---
 
+## [1.2.7] - 2026-12-05
+
+### Added
+- **10-Minute Heartbeat Progress Report Rule** ([`SKILL.md`](./SKILL.md), [`README.md`](./README.md)):
+  - Added mandatory 10-minute heartbeat reporting (`schedule(DurationSeconds=600, TimerCondition=<task_id>)`) for long-running background translation waves: automatically runs `check_progress.py` (and `key_quota_manager.py status` for external API waves), reports status to the user every 10 minutes even if no new chunks landed (triggering the 429 stall guard across consecutive stalled intervals), and auto-cancels early as soon as the task finishes.
+
+---
+
 ## [1.2.6] - 2026-12-05
 
 ### Added & Documented
