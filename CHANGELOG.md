@@ -4,6 +4,15 @@ All notable changes to the **vn-localization** skill are documented in this file
 
 ---
 
+## [1.2.8] - 2026-12-06
+
+### Fixed & Improved
+- **Incremental Per-Slice Persistence & Consecutive-429 Circuit Breaker in `api_retry_blocked.py`** ([`scripts/api_retry_blocked.py`](./scripts/api_retry_blocked.py), [`SKILL.md`](./SKILL.md), [`README.md`](./README.md)):
+  - Rewrote `api_retry_blocked.py` to flush every completed slice atomically (`chunks_out/<chunk>` + `safety_blocked_segments.json/.txt`) immediately under a thread lock as soon as each future completes—eliminating data loss when a long retry run is interrupted or cancelled mid-batch, and making `check_progress.py` reflect live slice-by-slice progress.
+  - Added `--max-consec-429` (default `4`) circuit breaker: halts submitting/executing remaining slices immediately after `N` consecutive `quota_429` failures (e.g., when only one exhausted key remains above `--reserve-rpd`), while keeping all unattempted slices pre-seeded and preserved safely in `safety_blocked_segments.json`.
+
+---
+
 ## [1.2.7] - 2026-12-05
 
 ### Added

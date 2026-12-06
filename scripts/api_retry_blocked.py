@@ -1,6 +1,8 @@
 """Layered slice-down retry for refused chunks via Google AI Studio API.
 
 Reuses translate_lines/init_keys/load_glossary from api_translate_wave.py.
+Persists every completed slice incrementally to chunks_out/ and safety_blocked_segments.*
+(zero data loss on interrupt) and halts early on consecutive quota_429 failures.
 
 Usage:
     python api_retry_blocked.py [--project <gt_project>] [--keys-file <api_keys.txt>] \
@@ -11,10 +13,50 @@ Usage:
 import argparse
 import concurrent.futures
 import json
+import os
+import threading
+import time
 from pathlib import Path
 
 import api_translate_wave as apiw
 import key_quota_manager as kqm
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
+    tmp.write_text(text, encoding="utf-8")
+    for attempt in range(5):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if attempt < 4:
+                time.sleep(0.05 * (attempt + 1))
+            else:
+                path.write_text(text, encoding="utf-8")
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+
+
+def _write_blocked_files(blocked_json: Path, blocked_txt: Path, remaining_blocked: list[dict]) -> None:
+    ordered = sorted(remaining_blocked, key=lambda x: (x["chunk"], x["chunk_local_range"][0]))
+    _atomic_write_text(blocked_json, json.dumps(ordered, ensure_ascii=False, indent=2))
+    lines = [
+        "以下段落因触发内容安全拦截、拒翻或配额未完成而保留原句：\n",
+        "=" * 72 + "\n",
+    ]
+    for b in ordered:
+        ls, le = b["chunk_local_range"]
+        fs, fe = b["file_entry_range"]
+        lines.append(
+            f"[{b['source_file']}] {b['chunk']} 局部[{ls}:{le}] 文件行号[{fs}:{fe}] "
+            f"({b['line_count']}行) | 原因: {b['reason']}\n"
+            f"  首句: {b['sample_first']}\n"
+            f"  末句: {b['sample_last']}\n\n"
+        )
+    _atomic_write_text(blocked_txt, "".join(lines))
 
 
 def main() -> None:
@@ -28,6 +70,12 @@ def main() -> None:
     parser.add_argument("--thinking-level", default="HIGH")
     parser.add_argument("--sub-size", type=int, default=20)
     parser.add_argument("--concurrency", type=int, default=3)
+    parser.add_argument(
+        "--max-consec-429",
+        type=int,
+        default=4,
+        help="Stop early after N consecutive quota_429 slice failures (0 disables; default 4)",
+    )
     parser.add_argument("--chunks", nargs="*")
     args = parser.parse_args()
 
@@ -35,6 +83,7 @@ def main() -> None:
     apiw.init_keys(gp, args.keys_file, state_file=args.state_file, model=args.model, reserve_rpd=args.reserve_rpd)
     chunks_in = gp / "chunks_in"
     chunks_out = gp / "chunks_out"
+    chunks_out.mkdir(parents=True, exist_ok=True)
     manifest_path = gp / "manifest.json"
     blocked_json = gp / "safety_blocked_segments.json"
     blocked_txt = gp / "safety_blocked_segments.txt"
@@ -46,7 +95,7 @@ def main() -> None:
     target_chunks = set(args.chunks or [])
 
     loaded_orig: dict[str, list[dict]] = {}
-    sub_tasks: list[tuple[str, int, int]] = []
+    sub_tasks: list[tuple[str, int, int, str]] = []
     selected_keys: set[tuple[str, tuple[int, int]]] = set()
 
     if args.mode == "skipped":
@@ -55,7 +104,7 @@ def main() -> None:
                 orig = json.loads((chunks_in / cname).read_text(encoding="utf-8"))
                 loaded_orig[cname] = orig
                 for s in range(0, len(orig), args.sub_size):
-                    sub_tasks.append((cname, s, min(len(orig), s + args.sub_size)))
+                    sub_tasks.append((cname, s, min(len(orig), s + args.sub_size), "pending_retry"))
     else:
         selected_segs = [
             b for b in all_blocked
@@ -67,17 +116,69 @@ def main() -> None:
                 loaded_orig[cname] = json.loads((chunks_in / cname).read_text(encoding="utf-8"))
             ls, le = b["chunk_local_range"]
             selected_keys.add((cname, (ls, le)))
+            orig_reason = str(b.get("reason", "pending_retry"))
             for s in range(ls, le, args.sub_size):
-                sub_tasks.append((cname, s, min(le, s + args.sub_size)))
+                sub_tasks.append((cname, s, min(le, s + args.sub_size), orig_reason))
 
     if not sub_tasks:
         print("No retry slices to run.")
         return
 
-    print(f"API retry mode={args.mode}: {len(loaded_orig)} chunks, {len(sub_tasks)} slices (sub_size={args.sub_size}, model={args.model}/{args.thinking_level}, conc={args.concurrency})")
+    # Pre-load chunk buffers and seed blocked_map so unattempted slices are never lost on halt/interrupt.
+    merged_by_chunk: dict[str, list[dict]] = {}
+    for cname, orig in loaded_orig.items():
+        out_path = chunks_out / cname
+        merged_by_chunk[cname] = json.loads(out_path.read_text(encoding="utf-8")) if out_path.exists() else list(orig)
 
-    def run_slice(task: tuple[str, int, int]) -> dict:
-        cname, s, e = task
+    blocked_map: dict[tuple[str, int, int], dict] = {}
+    if args.mode == "skipped":
+        processed = set(loaded_orig.keys())
+        for b in all_blocked:
+            if b.get("chunk") not in processed:
+                ls, le = b["chunk_local_range"]
+                blocked_map[(b["chunk"], ls, le)] = b
+    else:
+        for b in all_blocked:
+            ls, le = b["chunk_local_range"]
+            if (b["chunk"], (ls, le)) not in selected_keys:
+                blocked_map[(b["chunk"], ls, le)] = b
+
+    for cname, s, e, seed_reason in sub_tasks:
+        meta = by_chunk[cname]
+        orig = loaded_orig[cname]
+        file_base = int(meta["start"])
+        blocked_map[(cname, s, e)] = {
+            "chunk": cname,
+            "source_file": meta["source_file"],
+            "chunk_local_range": [s, e],
+            "file_entry_range": [file_base + s, file_base + e],
+            "line_count": e - s,
+            "reason": seed_reason,
+            "sample_first": orig[s]["message"],
+            "sample_last": orig[e - 1]["message"],
+        }
+
+    print(
+        f"API retry mode={args.mode}: {len(loaded_orig)} chunks, {len(sub_tasks)} slices "
+        f"(sub_size={args.sub_size}, model={args.model}/{args.thinking_level}, "
+        f"conc={args.concurrency}, max_consec_429={args.max_consec_429})",
+        flush=True,
+    )
+
+    io_lock = threading.Lock()
+    stop_event = threading.Event()
+    stats = {
+        "recovered": 0,
+        "still_blocked": 0,
+        "halted_unattempted": 0,
+        "consec_429": 0,
+        "chunks_touched": set(),
+    }
+
+    def run_slice(task: tuple[str, int, int, str]) -> dict:
+        cname, s, e, _ = task
+        if stop_event.is_set():
+            return {"chunk": cname, "s": s, "e": e, "halted": True}
         src_file = by_chunk[cname]["source_file"]
         sl = loaded_orig[cname][s:e]
         try:
@@ -89,85 +190,62 @@ def main() -> None:
             err = str(exc)
             return {"chunk": cname, "s": s, "e": e, "ok": False, "is_429": "quota_429" in err, "reason": err[:300]}
 
-    slice_results = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency) as pool:
-        for res in pool.map(run_slice, sub_tasks):
-            if res.get("is_429"):
-                print(f"  [429]  {res['chunk']}[{res['s']}:{res['e']}]: {res['reason']}")
-                slice_results.append(res)
-            else:
-                slice_results.append(res)
+        futures = [pool.submit(run_slice, t) for t in sub_tasks]
+        for fut in concurrent.futures.as_completed(futures):
+            r = fut.result()
+            cname, s, e = r["chunk"], r["s"], r["e"]
+            with io_lock:
+                if r.get("halted"):
+                    stats["halted_unattempted"] += (e - s)
+                    continue
 
-    if args.mode == "skipped":
-        processed = set(loaded_orig.keys())
-        remaining_blocked = [b for b in all_blocked if b.get("chunk") not in processed]
-    else:
-        remaining_blocked = [
-            b for b in all_blocked
-            if (b["chunk"], tuple(b["chunk_local_range"])) not in selected_keys
-        ]
+                out_path = chunks_out / cname
+                merged = merged_by_chunk[cname]
+                if r.get("ok"):
+                    for off, ent in enumerate(r["entries"]):
+                        merged[s + off] = ent
+                    _atomic_write_text(out_path, json.dumps(merged, ensure_ascii=False, indent=2))
+                    blocked_map.pop((cname, s, e), None)
+                    stats["recovered"] += (e - s)
+                    stats["consec_429"] = 0
+                    stats["chunks_touched"].add(cname)
+                    print(f"  [OK]   {cname}[{s}:{e}]: {e - s} lines (saved)", flush=True)
+                else:
+                    if not out_path.exists():
+                        _atomic_write_text(out_path, json.dumps(merged, ensure_ascii=False, indent=2))
+                        stats["chunks_touched"].add(cname)
+                    if (cname, s, e) in blocked_map:
+                        blocked_map[(cname, s, e)]["reason"] = r["reason"]
+                    stats["still_blocked"] += (e - s)
+                    is_429 = bool(r.get("is_429"))
+                    tag = "[429]" if is_429 else "[BLK]"
+                    print(f"  {tag:6s} {cname}[{s}:{e}]: {r['reason']}", flush=True)
+                    if is_429:
+                        stats["consec_429"] += 1
+                    else:
+                        stats["consec_429"] = 0
 
-    by_c_res: dict[str, list[dict]] = {}
-    for r in slice_results:
-        by_c_res.setdefault(r["chunk"], []).append(r)
+                _write_blocked_files(blocked_json, blocked_txt, list(blocked_map.values()))
 
-    recovered = 0
-    still_blocked = 0
-    chunks_written = 0
-    for cname, orig in loaded_orig.items():
-        meta = by_chunk[cname]
-        src_file = meta["source_file"]
-        file_base = int(meta["start"])
-        out_path = chunks_out / cname
-        merged = json.loads(out_path.read_text(encoding="utf-8")) if out_path.exists() else list(orig)
+                if args.max_consec_429 > 0 and stats["consec_429"] >= args.max_consec_429 and not stop_event.is_set():
+                    stop_event.set()
+                    print(
+                        f"  [HALT] Stopping early after {stats['consec_429']} consecutive quota_429 failures "
+                        "(all completed slices already saved; remaining slices preserved in safety_blocked_segments.json).",
+                        flush=True,
+                    )
 
-        c_res = sorted(by_c_res.get(cname, []), key=lambda x: x["s"])
-        if not c_res:
-            continue
-        for r in c_res:
-            s, e = r["s"], r["e"]
-            if r["ok"]:
-                for off, ent in enumerate(r["entries"]):
-                    merged[s + off] = ent
-                recovered += (e - s)
-                print(f"  [OK]   {cname}[{s}:{e}]: {e - s} lines")
-            else:
-                if not out_path.exists():
-                    for off in range(e - s):
-                        merged[s + off] = orig[s + off]
-                still_blocked += (e - s)
-                tag = "[429]" if r.get("is_429") else "[BLK]"
-                print(f"  {tag:6s} {cname}[{s}:{e}]: {r['reason']}")
-                remaining_blocked.append({
-                    "chunk": cname,
-                    "source_file": src_file,
-                    "chunk_local_range": [s, e],
-                    "file_entry_range": [file_base + s, file_base + e],
-                    "line_count": e - s,
-                    "reason": r["reason"],
-                    "sample_first": orig[s]["message"],
-                    "sample_last": orig[e - 1]["message"],
-                })
-        out_path.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
-        chunks_written += 1
+    # Ensure every touched/seeded chunk exists if mode=skipped wrote partial progress, and finalize blocked files.
+    _write_blocked_files(blocked_json, blocked_txt, list(blocked_map.values()))
 
-    remaining_blocked.sort(key=lambda x: (x["chunk"], x["chunk_local_range"][0]))
-    blocked_json.write_text(json.dumps(remaining_blocked, ensure_ascii=False, indent=2), encoding="utf-8")
-    with open(blocked_txt, "w", encoding="utf-8") as f:
-        f.write("以下段落因触发内容安全拦截、拒翻或配额未完成而保留原句：\n")
-        f.write("=" * 72 + "\n")
-        for b in remaining_blocked:
-            ls, le = b["chunk_local_range"]
-            fs, fe = b["file_entry_range"]
-            f.write(
-                f"[{b['source_file']}] {b['chunk']} 局部[{ls}:{le}] 文件行号[{fs}:{fe}] "
-                f"({b['line_count']}行) | 原因: {b['reason']}\n"
-                f"  首句: {b['sample_first']}\n"
-                f"  末句: {b['sample_last']}\n\n"
-            )
-
-    print(f"\nAPI retry done: chunks_updated={chunks_written}, recovered={recovered}, still_blocked={still_blocked}, total_blocked_segs={len(remaining_blocked)}")
-    print(kqm.format_status_report(apiw.get_quota_manager(), args.model))
+    print(
+        f"\nAPI retry done: chunks_updated={len(stats['chunks_touched'])}, "
+        f"recovered={stats['recovered']}, still_blocked={stats['still_blocked']}, "
+        f"halted_unattempted={stats['halted_unattempted']}, total_blocked_segs={len(blocked_map)}",
+        flush=True,
+    )
+    print(kqm.format_status_report(apiw.get_quota_manager(), args.model), flush=True)
 
 
 if __name__ == "__main__":
