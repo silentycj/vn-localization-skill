@@ -4,6 +4,26 @@ All notable changes to the **vn-localization** skill are documented in this file
 
 ---
 
+## [1.2.9] - 2026-12-06
+
+### Added & Improved
+- **Zero-Cost Partial TM Fill & Identical-Kanji Auto-Clear (`scripts/sync_recall_tm.py`)**:
+  - Added `--include-skipped` (allows TM-filling chunks listed in `skipped_chunks.json` and removes them on fill) and `--partial-fill` (writes all TM-matched + non-JP lines across partially matching recall chunks immediately into `chunks_out/` and records only contiguous unmatched JP runs as `tm_unmatched` in `safety_blocked_segments.json`, saving ~75%–90% of recall API calls).
+  - Enhanced `--recover-blocked` to auto-clear identical-Kanji / zero-Kana Chinese words (e.g., `「消毒」`, `表情。`, `尿道。`) instead of leaving them as false-positive blocked entries.
+- **5-Stage Anti-Refusal Retry Pipeline (`scripts/api_retry_blocked.py`, `SKILL.md`, `README.md`)**:
+  - Added `--dedup` mode for `--mode blocked`: deduplicates all remaining blocked/unmatched lines across main story & Recollection by `(name, message)`, translates each unique line once (with dynamic per-batch glossary pruning), and atomically fans out every recovered line to ALL matching `(chunk, idx)` slots.
+  - Added `--strategy binary` (`O(log N)` bisection of safety-refused batches instead of linearly shattering safe neighbors into fixed micro-slices), `hard_blocked` tagging for single-line hard refusals (`--include-hard-blocked` to override), and explicit opt-in `--google-fallback` (only when authorized by the user; strips `[・・/text]` emphasis-dot markup cleanly, preserves `「」` quotes & `name_map`, and fans out to all slots).
+  - Documented wrapping `await agent(...)` inside `try/except Exception` within `async def` helpers under `run_workflow` `parallel()` so one safety refusal never cancels sibling agents, plus unified multi-project `--state-file` quota tracking and recognizing true upstream daily exhaustion when `503`/dropped calls deplete real Google RPD.
+- **Non-GBK Unicode Folder Path Fix, Pre-OEP `LangID` Hook & `.patch` BSS Tail (`SKILL.md`)**:
+  - Documented fixing `初期起動エラー 1 / ファイルが開けません err 00` on Simplified Chinese Windows (`CP936`) when a Japanese folder contains non-GBK characters like `・` (U+30FB -> `'?'`): lock exact Unicode cwd via `GetModuleFileNameW` + `SetCurrentDirectoryW` in `EntryStub`, and hook `GetCurrentDirectoryA` -> `"."` / `GetModuleFileNameA(NULL)` -> `".\\<exe>"` only when the ANSI string contains `'?'` (`0x3F`).
+  - Documented pre-CRT IAT `GetSystemDefaultLangID`/`GetUserDefaultUILanguage` -> `0x0411` patching on unencrypted CSystem EXEs (neutralizing all 4 `LangID` garble fields at constructor root) and `.patch` `VirtualSize` BSS tail placement for compact EXE size (~11 KB raw overhead).
+
+### Fixed
+- **False-Positive Translated Emphasis-Dot Warning (`scripts/audit_scripts.py`)**:
+  - Updated `RUBY_RE` check so `[・・/base]` emphasis-dot markup only warns when `base` still contains Japanese Kana (`KANA_RE`), eliminating false warnings on properly translated Chinese emphasis dots like `[・・/灌肠]` and `[・・/那里]`.
+
+---
+
 ## [1.2.8] - 2026-12-06
 
 ### Fixed & Improved

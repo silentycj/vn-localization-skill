@@ -148,7 +148,8 @@ def audit_json(gp: Path) -> tuple[int, int]:
                     print(f"  [ERROR] {out_p.name}[{idx}]: unmapped name {b.get('name')!r} (expected {name_map[orig_n]!r})")
                     errors += 1
                 for ruby_m in RUBY_RE.finditer(msg):
-                    if KANA_RE.search(ruby_m.group(1)) or "・" in ruby_m.group(1):
+                    reading_no_dots = ruby_m.group(1).replace("・", "")
+                    if KANA_RE.search(reading_no_dots) or ("・" in ruby_m.group(1) and KANA_RE.search(ruby_m.group(2))):
                         print(f"  [WARN]  {out_p.name}[{idx}]: untranslated ruby/emphasis-dot markup {ruby_m.group(0)!r} in {msg!r}")
                         warnings += 1
                 cleaned_no_ruby = RUBY_RE.sub("", msg)

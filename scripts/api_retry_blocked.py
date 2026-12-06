@@ -1,25 +1,37 @@
-"""Layered slice-down retry for refused chunks via Google AI Studio API.
+"""Layered slice-down, global-dedup binary-search, and opt-in Google fallback retry for refused scripts.
 
 Reuses translate_lines/init_keys/load_glossary from api_translate_wave.py.
-Persists every completed slice incrementally to chunks_out/ and safety_blocked_segments.*
+Persists every completed slice/batch incrementally to chunks_out/ and safety_blocked_segments.*
 (zero data loss on interrupt) and halts early on consecutive quota_429 failures.
 
 Usage:
-    python api_retry_blocked.py [--project <gt_project>] [--keys-file <api_keys.txt>] \
+    # Classic chunk-slice retry for skipped chunks
+    python api_retry_blocked.py --project <gt_project> --keys-file <keys.txt> \
         --mode skipped --chunks chunk_0199.json --sub-size 20 --concurrency 3
-    python api_retry_blocked.py --mode blocked --sub-size 10 --concurrency 3
+
+    # v1.2.9 Global-dedup + binary-search poison-pill isolation (recommended for blocked segments)
+    python api_retry_blocked.py --project <gt_project> --keys-file <keys.txt> \
+        --mode blocked --dedup --strategy binary --sub-size 15 --thinking-level LOW --concurrency 3
+
+    # Explicit opt-in Google Translate fallback for final single-line hard_blocked entries
+    python api_retry_blocked.py --project <gt_project> --mode blocked --google-fallback
 """
 
 import argparse
 import concurrent.futures
 import json
 import os
+import re
 import threading
 import time
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 import api_translate_wave as apiw
 import key_quota_manager as kqm
+
+RUBY_RE = re.compile(r"\[[^/\]]+/([^\]]+)\]")
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -59,6 +71,317 @@ def _write_blocked_files(blocked_json: Path, blocked_txt: Path, remaining_blocke
     _atomic_write_text(blocked_txt, "".join(lines))
 
 
+def _rebuild_blocked_entries(
+    preserved_segs: list[dict],
+    unresolved_slots: dict[tuple[str, int], str],
+    by_chunk: dict[str, dict],
+    loaded_orig: dict[str, list[dict]],
+) -> list[dict]:
+    """Group remaining (chunk, idx) -> reason slots into contiguous segment records."""
+    by_c: dict[str, list[tuple[int, str]]] = {}
+    for (cname, idx), reason in unresolved_slots.items():
+        by_c.setdefault(cname, []).append((idx, reason))
+
+    out = list(preserved_segs)
+    for cname, items in sorted(by_c.items()):
+        items.sort(key=lambda x: x[0])
+        meta = by_chunk[cname]
+        orig = loaded_orig[cname]
+        base = int(meta["start"])
+        run_s, run_reason = items[0]
+        run_prev = run_s
+        for idx, reason in items[1:] + [(None, None)]:
+            if idx is not None and idx == run_prev + 1 and reason == run_reason:
+                run_prev = idx
+                continue
+            out.append(
+                {
+                    "chunk": cname,
+                    "source_file": meta["source_file"],
+                    "chunk_local_range": [run_s, run_prev + 1],
+                    "file_entry_range": [base + run_s, base + run_prev + 1],
+                    "line_count": run_prev - run_s + 1,
+                    "reason": run_reason,
+                    "sample_first": orig[run_s]["message"],
+                    "sample_last": orig[run_prev]["message"],
+                }
+            )
+            if idx is not None:
+                run_s = run_prev = idx
+                run_reason = reason
+    return out
+
+
+def _gtranslate_line(text: str) -> str:
+    clean = RUBY_RE.sub(r"\1", text)
+    has_q = clean.startswith("「") and clean.endswith("」")
+    inner = clean[1:-1] if has_q else clean
+    url = (
+        "https://translate.googleapis.com/translate_a/single"
+        "?client=gtx&sl=ja&tl=zh-CN&dt=t&q=" + urllib.parse.quote(inner)
+    )
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    tr = "".join(seg[0] for seg in data[0] if seg and seg[0]).strip()
+    if has_q:
+        tr = tr.strip("「」“”\"'")
+        tr = f"「{tr}」"
+    return tr
+
+
+def _run_google_fallback(
+    gp: Path,
+    by_chunk: dict[str, dict],
+    all_blocked: list[dict],
+    target_chunks: set[str],
+    name_map: dict[str, str],
+) -> None:
+    chunks_in = gp / "chunks_in"
+    chunks_out = gp / "chunks_out"
+    blocked_json = gp / "safety_blocked_segments.json"
+    blocked_txt = gp / "safety_blocked_segments.txt"
+
+    loaded_orig: dict[str, list[dict]] = {}
+    merged_by_chunk: dict[str, list[dict]] = {}
+    preserved_segs: list[dict] = []
+    unresolved_slots: dict[tuple[str, int], str] = {}
+    uniq_slots: dict[tuple[str, str], list[tuple[str, int]]] = {}
+
+    for b in all_blocked:
+        cname = b["chunk"]
+        if (target_chunks and cname not in target_chunks) or cname not in by_chunk:
+            preserved_segs.append(b)
+            continue
+        if cname not in loaded_orig:
+            orig = json.loads((chunks_in / cname).read_text(encoding="utf-8"))
+            loaded_orig[cname] = orig
+            out_p = chunks_out / cname
+            merged_by_chunk[cname] = json.loads(out_p.read_text(encoding="utf-8")) if out_p.exists() else list(orig)
+        ls, le = b["chunk_local_range"]
+        reason = str(b.get("reason", "hard_blocked"))
+        for idx in range(ls, le):
+            sr = loaded_orig[cname][idx]
+            unresolved_slots[(cname, idx)] = reason
+            uniq_slots.setdefault((sr.get("name", ""), sr["message"]), []).append((cname, idx))
+
+    if not uniq_slots:
+        print("No blocked lines to translate with Google Translate fallback.")
+        return
+
+    print(
+        f"Google Translate fallback (explicit opt-in): {len(uniq_slots)} unique lines "
+        f"across {len(unresolved_slots)} slots",
+        flush=True,
+    )
+    touched: set[str] = set()
+    ok_uniq = 0
+    ok_slots = 0
+    for i, (key, slots) in enumerate(uniq_slots.items(), 1):
+        nm, msg = key
+        try:
+            tr = _gtranslate_line(msg)
+            if not tr:
+                raise RuntimeError("empty response")
+            for cname, idx in slots:
+                sr = loaded_orig[cname][idx]
+                rec = {}
+                if "name" in sr:
+                    rec["name"] = name_map.get(sr["name"], sr["name"])
+                rec["message"] = tr
+                merged_by_chunk[cname][idx] = rec
+                unresolved_slots.pop((cname, idx), None)
+                touched.add(cname)
+                ok_slots += 1
+            ok_uniq += 1
+            print(f"  [GT] [{i}/{len(uniq_slots)}] OK ({len(slots)} slots)", flush=True)
+            time.sleep(0.25)
+        except Exception as exc:
+            print(f"  [ERR] [{i}/{len(uniq_slots)}] {str(exc)[:160]}", flush=True)
+
+    for cname in sorted(touched):
+        _atomic_write_text(chunks_out / cname, json.dumps(merged_by_chunk[cname], ensure_ascii=False, indent=2))
+    rem = _rebuild_blocked_entries(preserved_segs, unresolved_slots, by_chunk, loaded_orig)
+    _write_blocked_files(blocked_json, blocked_txt, rem)
+    print(
+        f"\nGoogle fallback done: unique_ok={ok_uniq}/{len(uniq_slots)}, "
+        f"slots_updated={ok_slots}, remaining_segments={len(rem)}",
+        flush=True,
+    )
+
+
+def _run_dedup_blocked(
+    args: argparse.Namespace,
+    gp: Path,
+    by_chunk: dict[str, dict],
+    all_blocked: list[dict],
+    target_chunks: set[str],
+    name_map: dict[str, str],
+    glossary: str,
+) -> None:
+    chunks_in = gp / "chunks_in"
+    chunks_out = gp / "chunks_out"
+    blocked_json = gp / "safety_blocked_segments.json"
+    blocked_txt = gp / "safety_blocked_segments.txt"
+
+    loaded_orig: dict[str, list[dict]] = {}
+    merged_by_chunk: dict[str, list[dict]] = {}
+    preserved_segs: list[dict] = []
+    unresolved_slots: dict[tuple[str, int], str] = {}
+    uniq_order: list[tuple[str, str]] = []
+    uniq_slots: dict[tuple[str, str], list[tuple[str, int]]] = {}
+    skipped_hard = 0
+
+    for b in all_blocked:
+        cname = b["chunk"]
+        reason = str(b.get("reason", "pending_retry"))
+        if (target_chunks and cname not in target_chunks) or cname not in by_chunk:
+            preserved_segs.append(b)
+            continue
+        if reason == "hard_blocked" and not args.include_hard_blocked:
+            preserved_segs.append(b)
+            skipped_hard += int(b.get("line_count", 0))
+            continue
+        if cname not in loaded_orig:
+            orig = json.loads((chunks_in / cname).read_text(encoding="utf-8"))
+            loaded_orig[cname] = orig
+            out_p = chunks_out / cname
+            merged_by_chunk[cname] = json.loads(out_p.read_text(encoding="utf-8")) if out_p.exists() else list(orig)
+        ls, le = b["chunk_local_range"]
+        for idx in range(ls, le):
+            sr = loaded_orig[cname][idx]
+            unresolved_slots[(cname, idx)] = reason
+            key = (sr.get("name", ""), sr["message"])
+            if key not in uniq_slots:
+                uniq_order.append(key)
+                uniq_slots[key] = []
+            uniq_slots[key].append((cname, idx))
+
+    if not uniq_order:
+        print(f"No dedup retry lines to run (skipped_hard_blocked={skipped_hard} lines).")
+        return
+
+    batches = [
+        (i, uniq_order[i : i + args.sub_size])
+        for i in range(0, len(uniq_order), args.sub_size)
+    ]
+    print(
+        f"API dedup retry: {len(uniq_order)} unique lines ({len(unresolved_slots)} slots, "
+        f"skipped_hard={skipped_hard}L) in {len(batches)} initial batch(es) "
+        f"(sub_size={args.sub_size}, strategy={args.strategy}, model={args.model}/{args.thinking_level}, "
+        f"conc={args.concurrency}, max_consec_429={args.max_consec_429})",
+        flush=True,
+    )
+
+    io_lock = threading.Lock()
+    stop_event = threading.Event()
+    stats = {
+        "uniq_ok": 0,
+        "slots_ok": 0,
+        "hard_blocked": 0,
+        "halted_uniq": 0,
+        "consec_429": 0,
+        "chunks_touched": set(),
+    }
+
+    def persist_recovered(items: list[tuple[str, str]], entries: list[dict], tag: str) -> None:
+        with io_lock:
+            touched_now: set[str] = set()
+            slot_cnt = 0
+            for key, ent in zip(items, entries):
+                tr_msg = ent["message"]
+                for cname, idx in uniq_slots[key]:
+                    sr = loaded_orig[cname][idx]
+                    rec = {}
+                    if "name" in sr:
+                        rec["name"] = name_map.get(sr["name"], ent.get("name", sr["name"]))
+                    rec["message"] = tr_msg
+                    merged_by_chunk[cname][idx] = rec
+                    unresolved_slots.pop((cname, idx), None)
+                    touched_now.add(cname)
+                    stats["chunks_touched"].add(cname)
+                    slot_cnt += 1
+            for cname in touched_now:
+                _atomic_write_text(
+                    chunks_out / cname,
+                    json.dumps(merged_by_chunk[cname], ensure_ascii=False, indent=2),
+                )
+            rem = _rebuild_blocked_entries(preserved_segs, unresolved_slots, by_chunk, loaded_orig)
+            _write_blocked_files(blocked_json, blocked_txt, rem)
+            stats["uniq_ok"] += len(items)
+            stats["slots_ok"] += slot_cnt
+            stats["consec_429"] = 0
+            print(f"  [OK]   {tag}: {len(items)} unique -> {slot_cnt} slots (saved)", flush=True)
+
+    def mark_failure(items: list[tuple[str, str]], reason: str, is_429: bool, tag: str) -> None:
+        with io_lock:
+            if not is_429 and len(items) == 1:
+                slot_reason = "hard_blocked"
+                stats["hard_blocked"] += 1
+            else:
+                slot_reason = reason
+            for key in items:
+                for cname, idx in uniq_slots[key]:
+                    if (cname, idx) in unresolved_slots:
+                        unresolved_slots[(cname, idx)] = slot_reason
+            rem = _rebuild_blocked_entries(preserved_segs, unresolved_slots, by_chunk, loaded_orig)
+            _write_blocked_files(blocked_json, blocked_txt, rem)
+            label = "[429]" if is_429 else ("[HARD]" if slot_reason == "hard_blocked" else "[BLK]")
+            print(f"  {label:6s} {tag} ({len(items)}L): {reason[:160]}", flush=True)
+            if is_429:
+                stats["consec_429"] += 1
+                if args.max_consec_429 > 0 and stats["consec_429"] >= args.max_consec_429 and not stop_event.is_set():
+                    stop_event.set()
+                    print(
+                        f"  [HALT] Stopping early after {stats['consec_429']} consecutive quota_429 failures "
+                        "(all completed lines already saved; remaining preserved in safety_blocked_segments.json).",
+                        flush=True,
+                    )
+            else:
+                stats["consec_429"] = 0
+
+    def process_slice(items: list[tuple[str, str]], tag: str) -> None:
+        if stop_event.is_set():
+            with io_lock:
+                stats["halted_uniq"] += len(items)
+            return
+        rows = [({"name": nm, "message": msg} if nm else {"message": msg}) for nm, msg in items]
+        try:
+            entries = apiw.translate_lines(
+                args.model, tag, "dedup_pool", rows, name_map, glossary, thinking_level=args.thinking_level
+            )
+            persist_recovered(items, entries, tag)
+            return
+        except Exception as exc:
+            err = str(exc)[:300]
+            is_429 = "quota_429" in err
+            if is_429 or len(items) <= 1 or args.strategy != "binary":
+                mark_failure(items, err, is_429, tag)
+                return
+            with io_lock:
+                stats["consec_429"] = 0
+                print(f"  [SPLIT] {tag} ({len(items)}L) refused -> bisecting ({err[:90]})", flush=True)
+            mid = len(items) // 2
+            process_slice(items[:mid], f"{tag}L")
+            process_slice(items[mid:], f"{tag}R")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency) as pool:
+        futs = [pool.submit(process_slice, items, f"d{off:03d}") for off, items in batches]
+        for f in concurrent.futures.as_completed(futs):
+            f.result()
+
+    rem = _rebuild_blocked_entries(preserved_segs, unresolved_slots, by_chunk, loaded_orig)
+    _write_blocked_files(blocked_json, blocked_txt, rem)
+    print(
+        f"\nAPI dedup retry done: chunks_updated={len(stats['chunks_touched'])}, "
+        f"unique_recovered={stats['uniq_ok']}/{len(uniq_order)}, slots_recovered={stats['slots_ok']}, "
+        f"hard_blocked={stats['hard_blocked']}, halted_unattempted={stats['halted_uniq']}, "
+        f"total_blocked_segs={len(rem)}",
+        flush=True,
+    )
+    print(kqm.format_status_report(apiw.get_quota_manager(), args.model), flush=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--project", help="Path to gt_project or game root")
@@ -71,6 +394,27 @@ def main() -> None:
     parser.add_argument("--sub-size", type=int, default=20)
     parser.add_argument("--concurrency", type=int, default=3)
     parser.add_argument(
+        "--dedup",
+        action="store_true",
+        help="Global (name, message) deduplication across blocked segments with fan-out writeback",
+    )
+    parser.add_argument(
+        "--strategy",
+        choices=["binary", "fixed"],
+        default="binary",
+        help="Retry split strategy in --dedup mode: 'binary' bisects refused batches (O(log N)); 'fixed' keeps fixed size",
+    )
+    parser.add_argument(
+        "--include-hard-blocked",
+        action="store_true",
+        help="Also retry single-line segments previously tagged hard_blocked in --dedup mode",
+    )
+    parser.add_argument(
+        "--google-fallback",
+        action="store_true",
+        help="Explicit opt-in: translate remaining safety_blocked_segments via Google Translate (requires user consent)",
+    )
+    parser.add_argument(
         "--max-consec-429",
         type=int,
         default=4,
@@ -80,7 +424,6 @@ def main() -> None:
     args = parser.parse_args()
 
     gp = apiw.resolve_gt_project(args.project)
-    apiw.init_keys(gp, args.keys_file, state_file=args.state_file, model=args.model, reserve_rpd=args.reserve_rpd)
     chunks_in = gp / "chunks_in"
     chunks_out = gp / "chunks_out"
     chunks_out.mkdir(parents=True, exist_ok=True)
@@ -93,6 +436,16 @@ def main() -> None:
     by_chunk = {m["chunk"]: m for m in manifest}
     all_blocked = json.loads(blocked_json.read_text(encoding="utf-8")) if blocked_json.exists() else []
     target_chunks = set(args.chunks or [])
+
+    if args.google_fallback:
+        _run_google_fallback(gp, by_chunk, all_blocked, target_chunks, name_map)
+        return
+
+    apiw.init_keys(gp, args.keys_file, state_file=args.state_file, model=args.model, reserve_rpd=args.reserve_rpd)
+
+    if args.dedup and args.mode == "blocked":
+        _run_dedup_blocked(args, gp, by_chunk, all_blocked, target_chunks, name_map, glossary)
+        return
 
     loaded_orig: dict[str, list[dict]] = {}
     sub_tasks: list[tuple[str, int, int, str]] = []
@@ -236,7 +589,6 @@ def main() -> None:
                         flush=True,
                     )
 
-    # Ensure every touched/seeded chunk exists if mode=skipped wrote partial progress, and finalize blocked files.
     _write_blocked_files(blocked_json, blocked_txt, list(blocked_map.values()))
 
     print(
