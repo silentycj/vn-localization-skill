@@ -4,6 +4,22 @@ All notable changes to the **vn-localization** skill are documented in this file
 
 ---
 
+## [1.2.10] - 2026-12-07
+
+### Fixed & Improved
+- **Auto-Invalidate `HTTP 401` (`UNAUTHENTICATED` / `ACCESS_TOKEN_TYPE_UNSUPPORTED`) Keys (`scripts/api_translate_wave.py`, `scripts/key_quota_manager.py`)**:
+  - Added `401` to permanent key invalidation in both `api_translate_wave.py` (`translate_lines`) and `key_quota_manager.py` (`check-models`), preventing revoked/malformed keys with `0/20` remaining RPD from being repeatedly selected first and poisoning every batch in a wave.
+- **Idle-429 Daily Exhaustion Auto-Promotion (`scripts/key_quota_manager.py`)**:
+  - Tracked `consec_429_idle` per pool/model: when a key receives `>= 3` consecutive `429` responses while its sliding 60s window has `0` prior calls (`RPM == 0`, ruling out local burst limits), it is automatically promoted to `daily_exhausted = True` (`Daily/Project 429 (3x idle 429)`) for the rest of the Pacific Time day—eliminating endless 22s retry loops on newer Google `429` payloads that omit `PerDay` details.
+- **Live Streaming, Incremental `skipped_chunks.json` Flush & `--max-consec-429` Circuit Breaker (`scripts/api_translate_wave.py`)**:
+  - Replaced blocking `pool.map` with `as_completed` so every finished packed request prints `[OK]/[SKIP]/[ERR]` immediately (`flush=True`) and flushes `skipped_chunks.json` incrementally, and added `--max-consec-429` (default `6`) fast halt on consecutive quota failures.
+- **Comma-Separated Multi-Key Selector (`scripts/key_quota_manager.py`)**:
+  - Enhanced `_matches_key_selector` to support comma-separated key lists (`--key 10,11` or `--key "#9,#10"`) in both `reset` and `set-limit`, allowing selective re-enabling of fixed keys without touching other known-invalid keys.
+- **External Key Troubleshooting Guide (`SKILL.md`, `README.md`)**:
+  - Documented root causes & fixes for `HTTP 401`, `HTTP 403` (`free tier is not available for this project` — EEA/UK/Switzerland GDPR restriction, missing Google Account DOB/age verification, Workspace/Education accounts), and brand-new keys returning instant `429` (shared quota inside an already-exhausted GCP Project -> create a fresh GCP Project first).
+
+---
+
 ## [1.2.9] - 2026-12-06
 
 ### Added & Improved

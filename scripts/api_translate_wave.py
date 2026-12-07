@@ -281,7 +281,16 @@ def translate_lines(
                 kind = "PerDay" if parsed["is_daily"] else "RPM/TPM"
                 last_err = f"quota_429(key#{lease.key_index} {kind}): {err_body[:260]}"
                 continue
-            if e.code in (400, 403) and ("API_KEY_INVALID" in err_body or "API key not valid" in err_body or "PERMISSION_DENIED" in err_body):
+            if e.code == 401 or (
+                e.code in (400, 403)
+                and (
+                    "API_KEY_INVALID" in err_body
+                    or "API key not valid" in err_body
+                    or "PERMISSION_DENIED" in err_body
+                    or "UNAUTHENTICATED" in err_body
+                    or "ACCESS_TOKEN_TYPE_UNSUPPORTED" in err_body
+                )
+            ):
                 mgr.record_invalid(lease, e.code, err_body)
                 last_err = f"key_invalid(key#{lease.key_index}): HTTP_{e.code}"
                 continue
@@ -387,6 +396,12 @@ def main() -> None:
     parser.add_argument("--pack-lines", type=int, default=240, help="Coalesce consecutive small chunks up to N lines per request (0 = disable)")
     parser.add_argument("--pack-chars", type=int, default=16000, help="Max total Japanese chars per coalesced request")
     parser.add_argument("--concurrency", type=int, default=4)
+    parser.add_argument(
+        "--max-consec-429",
+        type=int,
+        default=6,
+        help="Stop wave early after N consecutive quota_429 request failures (0 disables; default 6)",
+    )
     parser.add_argument("--chunks", nargs="*")
     args = parser.parse_args()
 
@@ -446,12 +461,19 @@ def main() -> None:
         f"keys={len(keys)}, remaining_pool_rpd={mgr.total_remaining_rpd(args.model)}, concurrency={args.concurrency})..."
     )
     t0 = time.monotonic()
-    newly_refused = []
+    newly_refused: list[str] = []
     quota_429 = 0
+    consec_429 = 0
     ok_cnt = 0
     err_cnt = 0
+    halted_cnt = 0
+    lines_done = 0
+    stop_event = threading.Event()
+    io_lock = threading.Lock()
 
     def worker(group: list[dict]) -> list[dict]:
+        if stop_event.is_set():
+            return [{"chunk": g["chunk"], "source": g["source_file"], "ok": False, "halted": True} for g in group]
         cnames = [g["chunk"] for g in group]
         label = cnames[0] if len(cnames) == 1 else f"{cnames[0]}..{cnames[-1]}({len(cnames)})"
         src_file = group[0]["source_file"] if len({g["source_file"] for g in group}) == 1 else "multi"
@@ -473,28 +495,48 @@ def main() -> None:
             return [{"chunk": g["chunk"], "source": g["source_file"], "ok": False, "refused": is_refused, "error": err[:900]} for g in group]
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency) as pool:
-        nested_results = list(pool.map(worker, groups))
-    results = [r for sub in nested_results for r in sub]
+        futs = [pool.submit(worker, g) for g in groups]
+        for fut in concurrent.futures.as_completed(futs):
+            sub = fut.result()
+            with io_lock:
+                if sub and all(r.get("halted") for r in sub):
+                    halted_cnt += len(sub)
+                    continue
+                req_hit_429 = False
+                req_refused_added = False
+                for r in sub:
+                    if r["ok"]:
+                        ok_cnt += 1
+                        lines_done += r["lines"]
+                        print(f"  [OK]   {r['chunk']} ({r['source']}): {r['lines']} lines | {r['sample']!r}", flush=True)
+                    elif r.get("refused"):
+                        newly_refused.append(r["chunk"])
+                        req_refused_added = True
+                        print(f"  [SKIP] {r['chunk']} ({r['source']}): {r['error']}", flush=True)
+                    else:
+                        err_cnt += 1
+                        if str(r.get("error", "")).startswith("quota_429"):
+                            quota_429 += 1
+                            req_hit_429 = True
+                        print(f"  [ERR]  {r['chunk']} ({r['source']}): {r['error']}", flush=True)
+
+                if req_refused_added:
+                    merged_skip = sorted(skipped | set(newly_refused))
+                    skipped_path.write_text(json.dumps(merged_skip, ensure_ascii=False, indent=2), encoding="utf-8")
+
+                if req_hit_429:
+                    consec_429 += 1
+                    if args.max_consec_429 > 0 and consec_429 >= args.max_consec_429 and not stop_event.is_set():
+                        stop_event.set()
+                        print(
+                            f"  [HALT] Stopping wave early after {consec_429} consecutive quota_429 request failures "
+                            "(all completed chunks already saved).",
+                            flush=True,
+                        )
+                else:
+                    consec_429 = 0
 
     elapsed = max(0.1, time.monotonic() - t0)
-    lines_done = 0
-    for r in results:
-        if r["ok"]:
-            ok_cnt += 1
-            lines_done += r["lines"]
-            print(f"  [OK]   {r['chunk']} ({r['source']}): {r['lines']} lines | {r['sample']!r}")
-        elif r.get("refused"):
-            newly_refused.append(r["chunk"])
-            print(f"  [SKIP] {r['chunk']} ({r['source']}): {r['error']}")
-        else:
-            err_cnt += 1
-            if str(r.get("error", "")).startswith("quota_429"):
-                quota_429 += 1
-            print(f"  [ERR]  {r['chunk']} ({r['source']}): {r['error']}")
-
-    if newly_refused:
-        merged_skip = sorted(skipped | set(newly_refused))
-        skipped_path.write_text(json.dumps(merged_skip, ensure_ascii=False, indent=2), encoding="utf-8")
 
     tm_post = prefill_from_tm(manifest, chunks_in, chunks_out, name_map)
     if tm_post:
@@ -503,7 +545,7 @@ def main() -> None:
     out_chunks = sorted(chunks_out.glob("chunk_*.json"))
     total_lines = sum(int(m["count"]) for m in manifest)
     total_done = sum(len(json.loads(c.read_text(encoding="utf-8"))) for c in out_chunks)
-    print(f"\nWave finished in {elapsed:.1f}s ({lines_done / elapsed:.2f} lines/s): ok={ok_cnt}/{total_target_chunks}, refused={len(newly_refused)}, errors={err_cnt}, quota_429={quota_429}")
+    print(f"\nWave finished in {elapsed:.1f}s ({lines_done / elapsed:.2f} lines/s): ok={ok_cnt}/{total_target_chunks}, refused={len(newly_refused)}, errors={err_cnt}, quota_429={quota_429}, halted={halted_cnt}", flush=True)
     print(kqm.format_status_report(mgr, args.model))
     print(f"Progress: chunks={len(out_chunks)}/{len(manifest)}, lines={total_done}/{total_lines} ({total_done / total_lines * 100:.2f}%)")
 

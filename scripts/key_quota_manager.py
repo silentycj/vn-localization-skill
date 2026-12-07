@@ -386,6 +386,7 @@ class QuotaManager:
             for mrec in p.get("models", {}).values():
                 mrec["daily_used"] = 0
                 mrec["daily_exhausted"] = False
+                mrec["consec_429_idle"] = 0
                 mrec["cool_until"] = 0.0
                 mrec["recent_calls"] = []
                 mrec["daily_tokens"] = {"prompt": 0, "candidates": 0, "thoughts": 0, "total": 0}
@@ -401,6 +402,7 @@ class QuotaManager:
                 "rpd": defaults["rpd"],
                 "daily_used": 0,
                 "daily_exhausted": False,
+                "consec_429_idle": 0,
                 "cool_until": 0.0,
                 "last_used_epoch": 0.0,
                 "recent_calls": [],
@@ -627,6 +629,7 @@ class QuotaManager:
             now = time.time()
             mrec = self._ensure_pool_unlocked(lease.pool_id, lease.model)
             mrec["daily_used"] = int(mrec.get("daily_used", 0)) + 1
+            mrec["consec_429_idle"] = 0
             mrec["cool_until"] = 0.0
             mrec["last_error"] = ""
 
@@ -666,13 +669,28 @@ class QuotaManager:
 
             if parsed["is_daily"]:
                 mrec["daily_exhausted"] = True
+                mrec["consec_429_idle"] = 0
                 if parsed["quota_value"] and parsed["quota_value"] > 0:
                     mrec["rpd"] = parsed["quota_value"]
                 mrec["last_error"] = f"PerDay 429 ({parsed.get('quota_id') or 'daily exhausted'})"
             else:
-                delay = float(parsed["retry_delay_s"] or 20.0) + 1.5
-                mrec["cool_until"] = max(float(mrec.get("cool_until", 0.0)), now + delay)
-                mrec["last_error"] = f"Rate 429 wait {delay:.0f}s ({parsed.get('quota_id') or 'RPM/TPM'})"
+                is_idle = len(mrec.get("recent_calls", [])) == 0
+                if is_idle:
+                    idle_cnt = int(mrec.get("consec_429_idle", 0)) + 1
+                    mrec["consec_429_idle"] = idle_cnt
+                else:
+                    idle_cnt = 0
+                    mrec["consec_429_idle"] = 0
+
+                if idle_cnt >= 3:
+                    mrec["daily_exhausted"] = True
+                    mrec["cool_until"] = 0.0
+                    parsed["is_daily"] = True
+                    mrec["last_error"] = f"Daily/Project 429 ({idle_cnt}x idle 429)"
+                else:
+                    delay = float(parsed["retry_delay_s"] or 20.0) + 1.5
+                    mrec["cool_until"] = max(float(mrec.get("cool_until", 0.0)), now + delay)
+                    mrec["last_error"] = f"Rate 429 wait {delay:.0f}s ({parsed.get('quota_id') or 'RPM/TPM'})"
             self._save_unlocked()
         return parsed
 
@@ -909,10 +927,12 @@ class QuotaManager:
                 mrec = self._ensure_pool_unlocked(krec["pool_id"], model)
                 if reset_cooldown:
                     mrec["cool_until"] = 0.0
+                    mrec["consec_429_idle"] = 0
                     mrec["last_error"] = ""
                 if reset_daily:
                     mrec["daily_used"] = 0
                     mrec["daily_exhausted"] = False
+                    mrec["consec_429_idle"] = 0
                     mrec["daily_tokens"] = {"prompt": 0, "candidates": 0, "thoughts": 0, "total": 0}
                 updated.append(f"#{spec['index']} {spec['masked']} ({krec['label']})")
             self._save_unlocked()
@@ -921,6 +941,8 @@ class QuotaManager:
 
 def _matches_key_selector(target: str, spec: dict[str, Any], krec: dict[str, Any]) -> bool:
     t = target.strip()
+    if "," in t:
+        return any(_matches_key_selector(part, spec, krec) for part in t.split(",") if part.strip())
     if t.lower() == "all":
         return True
     if t.startswith("#") and t[1:].isdigit() and int(t[1:]) == spec["index"]:
@@ -981,7 +1003,7 @@ def check_models_zero_cost(mgr: QuotaManager, target_model: str) -> None:
             print(f"  [OK] #{spec['index']} {spec['masked']}: model={data.get('name', target_model)} in_limit={in_lim} out_limit={out_lim}")
         except urllib.error.HTTPError as e:
             body = e.read().decode("utf-8", errors="replace")[:260]
-            if e.code in (400, 403):
+            if e.code in (400, 401, 403):
                 with mgr.lock:
                     mgr.state["keys"][kid]["invalid"] = True
                     mgr.state["keys"][kid]["invalid_reason"] = f"HTTP_{e.code}: {body[:140]}"
@@ -1006,7 +1028,7 @@ def main() -> None:
 
     p_set = sub.add_parser("set-limit", help="Configure per-key/pool RPM, TPM, RPD, reserve, cap, label, or project-group")
     add_common(p_set)
-    p_set.add_argument("--key", default="all", help="Key selector (#1, 1, key_id, masked, label, or 'all')")
+    p_set.add_argument("--key", default="all", help="Key selector (#1, 1, 10,11, #9,#10, key_id, masked, label, or 'all')")
     p_set.add_argument("--rpm", type=int)
     p_set.add_argument("--tpm", type=int)
     p_set.add_argument("--rpd", type=int)
@@ -1031,7 +1053,7 @@ def main() -> None:
 
     p_rst = sub.add_parser("reset", help="Reset cooldown, invalid flag, or daily counters")
     add_common(p_rst)
-    p_rst.add_argument("--key", default="all")
+    p_rst.add_argument("--key", default="all", help="Key selector (single or comma-separated, e.g. 10,11, #9,#10, or 'all')")
     p_rst.add_argument("--daily", action="store_true")
     p_rst.add_argument("--cooldown", action="store_true")
     p_rst.add_argument("--invalid", action="store_true")

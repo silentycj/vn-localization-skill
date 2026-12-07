@@ -31,7 +31,7 @@
 vn-localization/
 ├── SKILL.md                         # 技能主入口、核心不变量与 6 步工作流说明
 ├── README.md                        # 仓库说明文档与版本概要
-├── CHANGELOG.md                     # 版本迭代记录（v1.0.0 -> v1.2.9）
+├── CHANGELOG.md                     # 版本迭代记录（v1.0.0 -> v1.2.10）
 ├── references/
 │   ├── multi_engine_guide.md        # 13 类主流 Galgame 引擎解包/注入/字体/UI 通用对照表
 │   └── engine_and_patching.md       # 工具参数、GalTransl 词表规范、PE/字体/存档/对话框 Hook 与防死循环打包细节
@@ -49,6 +49,7 @@ vn-localization/
 
 ## 版本迭代概要（详见 [CHANGELOG.md](./CHANGELOG.md)）
 
+- **v1.2.10 (2026-12-07)**：修复 `api_translate_wave.py` 与 `key_quota_manager.py` 漏拦 `HTTP 401`（`UNAUTHENTICATED`/`ACCESS_TOKEN_TYPE_UNSUPPORTED`）导致坏 Key 反复抢占并污染整波任务的缺陷；新增 `3x idle 429`（60s 零请求时连续 3 次 429 自动升级为 `daily_exhausted`）解决新版接口省略 `PerDay` 导致的 22 秒死等循环；`api_translate_wave.py` 改用 `as_completed` 实时流式打印、增量保存 `skipped_chunks.json` 并补齐 `--max-consec-429`（默认 `6`）熔断；`key_quota_manager.py` 支持逗号多选 `--key 10,11` 精准重置/配置；并在 `SKILL.md` 沉淀 `401 / 403（欧区 GDPR、年龄验证、Workspace）/ 同项目新 Key 秒 429` 排障指南。
 - **v1.2.9 (2026-12-06)**：重构抗拒翻重试流水线与工程细节——升级 `sync_recall_tm.py` 新增 `--include-skipped`、`--partial-fill`（零成本部分回填缺失回忆块并仅登记未命中行）及中日同形纯汉字自动放行；升级 `api_retry_blocked.py` 新增 `--dedup` 全局 `(speaker, message)` 去重扇出回填、`--strategy binary` `O(log N)` 二分毒丸定位、`hard_blocked` 永久归档标记与显式授权 `--google-fallback` 谷歌翻译兜底；修复 `audit_scripts.py` 对已汉化着重号（如 `[・・/灌肠]`）的误报；新增简体中文 Windows 下非 GBK 日文目录名（如含 `・` U+30FB 触发 `初期起動エラー 1 / err 00`）的 `SetCurrentDirectoryW` + `GetCurrentDirectoryA/GetModuleFileNameA` `?` 兜底方案、未加密 EXE 的 OEP 前置 `LangID` 根治与 `.patch` BSS 尾部紧凑布局、`run_workflow` `parallel()` 异常隔离及多作共享 `--state-file` 规范。
 - **v1.2.8 (2026-12-06)**：重构 `api_retry_blocked.py`，实现**每完成一个切片立刻原子写盘**（同步更新 `chunks_out/` 与 `safety_blocked_segments.*`，中途强杀或断网零丢失、`check_progress.py` 实时可见），并新增 `--max-consec-429`（默认 `4`）连续 429 快速熔断开关，杜绝单个耗尽 Key 拖死整批收尾且完整保留未跑切片。
 - **v1.2.7 (2026-12-05)**：新增长时间后台翻译的 **10 分钟定时进度心跳汇报规则**（通过 `schedule(DurationSeconds=600, TimerCondition=<task_id>)` 实现：任务提前结束自动取消，每 10 分钟即使无新进展也主动跑 `check_progress.py` 与配额状态汇报，连续卡死则触发 429 空转熔断）。
