@@ -34,6 +34,35 @@ import key_quota_manager as kqm
 RUBY_RE = re.compile(r"\[[^/\]]+/([^\]]+)\]")
 
 
+def _is_non_content_halt_or_transient(err: str) -> bool:
+    low = err.lower()
+    return any(
+        tok in low
+        for tok in (
+            "quota_429",
+            "upstream_503_overload_halted",
+            "fatal_api_halt",
+            "http_400_bad_request",
+            "http_50",
+            "http_529",
+            "http_408",
+            "http_499",
+            "timed out",
+            "timeout",
+            "remote end closed",
+            "incompleteread",
+            "connection",
+            "reset by peer",
+            "ssl",
+            "eof occurred",
+        )
+    )
+
+
+def _is_global_halt_error(err: str) -> bool:
+    return ("upstream_503_overload_halted" in err) or ("fatal_api_halt" in err)
+
+
 def _atomic_write_text(path: Path, text: str) -> None:
     tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
     tmp.write_text(text, encoding="utf-8")
@@ -313,11 +342,14 @@ def _run_dedup_blocked(
             stats["consec_429"] = 0
             print(f"  [OK]   {tag}: {len(items)} unique -> {slot_cnt} slots (saved)", flush=True)
 
-    def mark_failure(items: list[tuple[str, str]], reason: str, is_429: bool, tag: str) -> None:
+    def mark_failure(items: list[tuple[str, str]], reason: str, is_429: bool, is_non_content: bool, tag: str) -> None:
         with io_lock:
-            if not is_429 and len(items) == 1:
+            is_global_halt = _is_global_halt_error(reason)
+            if not is_non_content and len(items) == 1:
                 slot_reason = "hard_blocked"
                 stats["hard_blocked"] += 1
+            elif is_non_content:
+                slot_reason = reason[:180]
             else:
                 slot_reason = reason
             for key in items:
@@ -326,9 +358,16 @@ def _run_dedup_blocked(
                         unresolved_slots[(cname, idx)] = slot_reason
             rem = _rebuild_blocked_entries(preserved_segs, unresolved_slots, by_chunk, loaded_orig)
             _write_blocked_files(blocked_json, blocked_txt, rem)
-            label = "[429]" if is_429 else ("[HARD]" if slot_reason == "hard_blocked" else "[BLK]")
-            print(f"  {label:6s} {tag} ({len(items)}L): {reason[:160]}", flush=True)
-            if is_429:
+            label = "[HALT]" if is_global_halt else ("[429]" if is_429 else ("[TRAN]" if is_non_content else ("[HARD]" if slot_reason == "hard_blocked" else "[BLK]")))
+            print(f"  {label:6s} {tag} ({len(items)}L): {reason[:220]}", flush=True)
+            if is_global_halt and not stop_event.is_set():
+                stop_event.set()
+                print(
+                    f"  [HALT] Global API circuit breaker tripped ({reason[:220]}); "
+                    "stopping immediately without marking transient lines as hard_blocked.",
+                    flush=True,
+                )
+            elif is_429:
                 stats["consec_429"] += 1
                 if args.max_consec_429 > 0 and stats["consec_429"] >= args.max_consec_429 and not stop_event.is_set():
                     stop_event.set()
@@ -348,15 +387,24 @@ def _run_dedup_blocked(
         rows = [({"name": nm, "message": msg} if nm else {"message": msg}) for nm, msg in items]
         try:
             entries = apiw.translate_lines(
-                args.model, tag, "dedup_pool", rows, name_map, glossary, thinking_level=args.thinking_level
+                args.model,
+                tag,
+                "dedup_pool",
+                rows,
+                name_map,
+                glossary,
+                thinking_level=args.thinking_level,
+                request_timeout=args.timeout,
+                max_overload=args.max_overload,
             )
             persist_recovered(items, entries, tag)
             return
         except Exception as exc:
-            err = str(exc)[:300]
+            err = str(exc)[:320]
             is_429 = "quota_429" in err
-            if is_429 or len(items) <= 1 or args.strategy != "binary":
-                mark_failure(items, err, is_429, tag)
+            is_non_content = _is_non_content_halt_or_transient(err)
+            if is_non_content or len(items) <= 1 or args.strategy != "binary":
+                mark_failure(items, err, is_429, is_non_content, tag)
                 return
             with io_lock:
                 stats["consec_429"] = 0
@@ -419,6 +467,18 @@ def main() -> None:
         type=int,
         default=4,
         help="Stop early after N consecutive quota_429 slice failures (0 disables; default 4)",
+    )
+    parser.add_argument(
+        "--max-overload",
+        type=int,
+        default=4,
+        help="Stop immediately after N consecutive 503/timeout failures across pools (0 disables; default 4)",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=0,
+        help="Per-request HTTP read timeout in seconds (0 = auto by thinkingLevel & PT reset-surge window)",
     )
     parser.add_argument("--chunks", nargs="*")
     args = parser.parse_args()
@@ -536,12 +596,28 @@ def main() -> None:
         sl = loaded_orig[cname][s:e]
         try:
             entries = apiw.translate_lines(
-                args.model, f"{cname}[{s}:{e}]", src_file, sl, name_map, glossary, thinking_level=args.thinking_level
+                args.model,
+                f"{cname}[{s}:{e}]",
+                src_file,
+                sl,
+                name_map,
+                glossary,
+                thinking_level=args.thinking_level,
+                request_timeout=args.timeout,
+                max_overload=args.max_overload,
             )
             return {"chunk": cname, "s": s, "e": e, "ok": True, "entries": entries}
         except Exception as exc:
             err = str(exc)
-            return {"chunk": cname, "s": s, "e": e, "ok": False, "is_429": "quota_429" in err, "reason": err[:300]}
+            return {
+                "chunk": cname,
+                "s": s,
+                "e": e,
+                "ok": False,
+                "is_429": "quota_429" in err,
+                "is_global_halt": _is_global_halt_error(err),
+                "reason": err[:320],
+            }
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency) as pool:
         futures = [pool.submit(run_slice, t) for t in sub_tasks]
@@ -565,16 +641,24 @@ def main() -> None:
                     stats["chunks_touched"].add(cname)
                     print(f"  [OK]   {cname}[{s}:{e}]: {e - s} lines (saved)", flush=True)
                 else:
-                    if not out_path.exists():
+                    is_global_halt = bool(r.get("is_global_halt"))
+                    if not out_path.exists() and not is_global_halt:
                         _atomic_write_text(out_path, json.dumps(merged, ensure_ascii=False, indent=2))
                         stats["chunks_touched"].add(cname)
                     if (cname, s, e) in blocked_map:
                         blocked_map[(cname, s, e)]["reason"] = r["reason"]
                     stats["still_blocked"] += (e - s)
                     is_429 = bool(r.get("is_429"))
-                    tag = "[429]" if is_429 else "[BLK]"
+                    tag = "[HALT]" if is_global_halt else ("[429]" if is_429 else "[BLK]")
                     print(f"  {tag:6s} {cname}[{s}:{e}]: {r['reason']}", flush=True)
-                    if is_429:
+                    if is_global_halt and not stop_event.is_set():
+                        stop_event.set()
+                        print(
+                            f"  [HALT] Global API circuit breaker tripped: {r['reason']} "
+                            "(all completed slices saved; remaining slices preserved in safety_blocked_segments.json).",
+                            flush=True,
+                        )
+                    elif is_429:
                         stats["consec_429"] += 1
                     else:
                         stats["consec_429"] = 0

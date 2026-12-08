@@ -17,7 +17,7 @@
    - 通过 `glossary.json` 强制维护 `name_map` 与四类固定词表：**【人物名称/称呼】**、**【道具/物品】**、**【地点/机构】**、**【其他专有名词/术法/种族】**。
 5. **自适应分批翻译、回想同步与分层拒翻回收（`run_workflow` / TM 交叉找回）**
    - **固定高水准模型**：默认强制使用 `model="inherit"` 并遵循 `humanizer-zh` 润色规则，消除机翻腔与多余译制结构，并完整保留 `\u3000` 等纯空白格式行。
-   - **直连 API Key 优先与防错**：若用户提供了外部 `--keys-file`，优先使用直连 API 脚本（`api_translate_wave.py` / `api_retry_blocked.py`）以节省 Agent 上下文 Token；若不可用则询问后再切回 IDE 额度。根据每批耗时、吞吐与 `429` 限流动态调整 `batch_size` 与并发窗口（`usage_state.json`），遇配额不足立即熔断通知；轮换 Key 时区分 `PerDay` 与瞬时 `429`、兜底处理 `429` 响应体的 `IncompleteRead`。
+   - **直连 API Key 优先与 12 类全场景智能熔断**：若用户提供了外部 `--keys-file`，优先使用直连 API 脚本（`api_translate_wave.py` / `api_retry_blocked.py`）以节省 Agent 上下文 Token；若不可用则询问后再切回 IDE 额度。内置 12 类 API 异常识别与熔断机制：自动隔离 `400/401/403`（含泄露 Key、地区/年龄限制、`SERVICE_DISABLED`）坏 Key，`404`（模型不存在）与 `400`（不支持出口 IP）首单全局止损，区分 `PerDay`/`3x idle 429` 与瞬时 `RPM/TPM 429`，并在跨 `>=3` 个池连续 `503`/超时时通过零配额控制面 `GET /v1beta/models` 探针精准判定 **`DAILY_RESET_SURGE_OVERLOAD`（`00:00–02:00 PT` 重置高峰过载）**、**`UPSTREAM_503_QUEUE_OVERLOAD`** 或 **`NETWORK_OR_ENDPOINT_UNREACHABLE`**，立即全局停机汇报、杜绝盲目重试暗扣真实 RPD，同时对 `MAX_TOKENS` 截断自动降档 `LOW` 自愈且严防瞬时 `503` 误标 `hard_blocked`。
    - **回想副本免 API 同步、拒翻清理与 Google 翻译兜底（`sync_recall_tm.py`）**：优先翻译正篇剧本后，用精确译文记忆自动回填回想副本（大幅削减重复请求，保证回想模式同步汉化）；整块拒翻先写入 `skipped_chunks.json`，经 `sub_size=20 -> 10 -> 5` 逐层剥离并结合 `--recover-blocked` 交叉找回；对最终仍拦截的极少数片段，可在用户确认后使用 Google 翻译兜底（保留 `\r\n` 与 `name_map`）实现 `100%` 全清零。
    - **技能同步规范**：每次更新技能并推送 GitHub 时，须同步更新 `SKILL.md`、`CHANGELOG.md` 与 `README.md`。
    - **强制进度汇报**：每次翻译或重试批次结束后自动输出分块、文件覆盖、行数百分比与拦截统计。
@@ -31,7 +31,7 @@
 vn-localization/
 ├── SKILL.md                         # 技能主入口、核心不变量与 6 步工作流说明
 ├── README.md                        # 仓库说明文档与版本概要
-├── CHANGELOG.md                     # 版本迭代记录（v1.0.0 -> v1.2.10）
+├── CHANGELOG.md                     # 版本迭代记录（v1.0.0 -> v1.2.11）
 ├── references/
 │   ├── multi_engine_guide.md        # 13 类主流 Galgame 引擎解包/注入/字体/UI 通用对照表
 │   └── engine_and_patching.md       # 工具参数、GalTransl 词表规范、PE/字体/存档/对话框 Hook 与防死循环打包细节
@@ -49,6 +49,7 @@ vn-localization/
 
 ## 版本迭代概要（详见 [CHANGELOG.md](./CHANGELOG.md)）
 
+- **v1.2.11 (2026-12-08)**：构建 **12 类外部 API 异常智能诊断与全局快速熔断体系**——`key_quota_manager.py` 新增太平洋零点重置高峰窗口识别（`00:00–02:00 PT`，冬令时北京时间 `16:00–18:00`）、零配额控制面探针（`GET /v1beta/models`）与 `probe [--ping]` 子命令、`record_overload` 跨池 `503`/超时自动判定 `DAILY_RESET_SURGE_OVERLOAD` / `UPSTREAM_503_QUEUE_OVERLOAD` / `NETWORK_OR_ENDPOINT_UNREACHABLE` 立即停机汇报（防止无效重试暗扣上游 RPD），以及 `HTTP 404 MODEL_NOT_FOUND` / `HTTP 400 UNSUPPORTED_REGION_IP` 首单全局致命熔断；`api_translate_wave.py` 新增按思考档位与重置高峰自适应短超时（`--timeout`）、`--max-overload`、`RECITATION` 安全捕获与 `MAX_TOKENS` 截断自动降档 `LOW` 自愈；修复 `api_retry_blocked.py` 将瞬时 `503`/断连单句误标为 `hard_blocked` 的缺陷，并同步更新 `SKILL.md` 规范。
 - **v1.2.10 (2026-12-07)**：修复 `api_translate_wave.py` 与 `key_quota_manager.py` 漏拦 `HTTP 401`（`UNAUTHENTICATED`/`ACCESS_TOKEN_TYPE_UNSUPPORTED`）导致坏 Key 反复抢占并污染整波任务的缺陷；新增 `3x idle 429`（60s 零请求时连续 3 次 429 自动升级为 `daily_exhausted`）解决新版接口省略 `PerDay` 导致的 22 秒死等循环；`api_translate_wave.py` 改用 `as_completed` 实时流式打印、增量保存 `skipped_chunks.json` 并补齐 `--max-consec-429`（默认 `6`）熔断；`key_quota_manager.py` 支持逗号多选 `--key 10,11` 精准重置/配置；并在 `SKILL.md` 沉淀 `401 / 403（欧区 GDPR、年龄验证、Workspace）/ 同项目新 Key 秒 429` 排障指南。
 - **v1.2.9 (2026-12-06)**：重构抗拒翻重试流水线与工程细节——升级 `sync_recall_tm.py` 新增 `--include-skipped`、`--partial-fill`（零成本部分回填缺失回忆块并仅登记未命中行）及中日同形纯汉字自动放行；升级 `api_retry_blocked.py` 新增 `--dedup` 全局 `(speaker, message)` 去重扇出回填、`--strategy binary` `O(log N)` 二分毒丸定位、`hard_blocked` 永久归档标记与显式授权 `--google-fallback` 谷歌翻译兜底；修复 `audit_scripts.py` 对已汉化着重号（如 `[・・/灌肠]`）的误报；新增简体中文 Windows 下非 GBK 日文目录名（如含 `・` U+30FB 触发 `初期起動エラー 1 / err 00`）的 `SetCurrentDirectoryW` + `GetCurrentDirectoryA/GetModuleFileNameA` `?` 兜底方案、未加密 EXE 的 OEP 前置 `LangID` 根治与 `.patch` BSS 尾部紧凑布局、`run_workflow` `parallel()` 异常隔离及多作共享 `--state-file` 规范。
 - **v1.2.8 (2026-12-06)**：重构 `api_retry_blocked.py`，实现**每完成一个切片立刻原子写盘**（同步更新 `chunks_out/` 与 `safety_blocked_segments.*`，中途强杀或断网零丢失、`check_progress.py` 实时可见），并新增 `--max-consec-429`（默认 `4`）连续 429 快速熔断开关，杜绝单个耗尽 Key 拖死整批收尾且完整保留未跑切片。

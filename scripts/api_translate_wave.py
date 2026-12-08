@@ -136,8 +136,12 @@ def call_gemini(
         raise err
     c0 = cands[0]
     fr = c0.get("finishReason", "")
-    if fr in ("SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII"):
+    if fr in ("SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "RECITATION", "IMAGE_SAFETY"):
         err = RuntimeError(f"safety_finish_{fr}")
+        setattr(err, "usage_metadata", usage_meta)
+        raise err
+    if fr == "MAX_TOKENS":
+        err = RuntimeError("max_tokens_truncated")
         setattr(err, "usage_metadata", usage_meta)
         raise err
     parts = c0.get("content", {}).get("parts", [])
@@ -201,6 +205,17 @@ def encode_compact_payload(orig: list[dict]) -> str:
     return "\n".join(rows)
 
 
+def resolve_request_timeout(thinking_level: str | None, explicit_timeout: int = 0) -> int:
+    """Compute adaptive HTTP read timeout by thinking level and PT reset-surge window."""
+    if explicit_timeout and explicit_timeout > 0:
+        return int(explicit_timeout)
+    lvl = (thinking_level or "").strip().upper()
+    base = 75 if lvl == "LOW" else (120 if lvl == "MEDIUM" else (180 if lvl == "HIGH" else 150))
+    if kqm.pt_reset_window_info()["in_reset_surge_window"]:
+        return min(base, 90)
+    return base
+
+
 def translate_lines(
     model: str,
     label: str,
@@ -209,6 +224,8 @@ def translate_lines(
     name_map: dict[str, str],
     glossary: str,
     thinking_level: str | None = None,
+    request_timeout: int = 0,
+    max_overload: int = 4,
 ) -> list[dict]:
     payload_text = encode_compact_payload(orig)
     filtered_glossary = filter_glossary_for_batch(orig, glossary, name_map)
@@ -226,20 +243,31 @@ def translate_lines(
     )
 
     mgr = get_quota_manager()
-    est_tokens = max(512, len(base_prompt) + (3000 if thinking_level and thinking_level.upper() == "HIGH" else 1200))
+    cur_thinking = thinking_level
+    est_tokens = max(512, len(base_prompt) + (3000 if cur_thinking and cur_thinking.upper() == "HIGH" else 1200))
     last_err = None
     last_kid: str | None = None
     content_attempts = 0
     max_attempts = max(16, len(mgr.specs) * 4)
     for _loop in range(max_attempts):
+        halt_reason = mgr.get_halt_reason(model)
+        if halt_reason:
+            raise RuntimeError(halt_reason if halt_reason.startswith("fatal_api_halt") else f"upstream_503_overload_halted: {halt_reason}")
         lease = mgr.acquire(model, est_tokens=est_tokens, preferred_kid=last_kid)
         if lease is None:
+            halt_reason = mgr.get_halt_reason(model)
+            if halt_reason:
+                raise RuntimeError(halt_reason if halt_reason.startswith("fatal_api_halt") else f"upstream_503_overload_halted: {halt_reason}")
             raise RuntimeError("quota_429_all_keys_daily_exhausted")
         last_kid = lease.key_id
-        is_content_retry = content_attempts > 0 and last_err and not any(t in last_err for t in ("quota_429", "HTTP_50", "timed out", "remote end closed", "connection", "invalid"))
+        is_content_retry = content_attempts > 0 and last_err and not any(
+            t in last_err.lower()
+            for t in ("quota_429", "http_50", "http_529", "timed out", "timeout", "remote end closed", "incompleteread", "connection", "ssl", "invalid")
+        )
         prompt = base_prompt if not is_content_retry else f"{base_prompt}\n\nRETRY NOTE: Previous attempt failed ({last_err}). Output EXACTLY {len(orig)} items with `idx` 0..{len(orig)-1}."
+        req_timeout = resolve_request_timeout(cur_thinking, request_timeout)
         try:
-            res, usage_meta = call_gemini(model, prompt, thinking_level=thinking_level, raw_key=lease.key)
+            res, usage_meta = call_gemini(model, prompt, thinking_level=cur_thinking, timeout=req_timeout, raw_key=lease.key)
             mgr.record_success(lease, usage_meta)
             got = res.get("items", [])
             if len(got) == 0:
@@ -276,11 +304,30 @@ def translate_lines(
             except Exception as read_exc:
                 raw_err = getattr(read_exc, "partial", b"")
             err_body = raw_err.decode("utf-8", errors="replace")[:900]
+            low_body = err_body.lower()
             if e.code == 429:
                 parsed = mgr.record_429(lease, err_body)
                 kind = "PerDay" if parsed["is_daily"] else "RPM/TPM"
                 last_err = f"quota_429(key#{lease.key_index} {kind}): {err_body[:260]}"
                 continue
+            if e.code == 404:
+                raise RuntimeError(
+                    mgr.record_fatal_halt(
+                        lease,
+                        model,
+                        "MODEL_NOT_FOUND",
+                        f"HTTP 404 for `{model}` — verify model ID via `key_quota_manager.py check-models`: {err_body[:180]}",
+                    )
+                )
+            if e.code == 400 and ("location is not supported" in low_body or "failed_precondition" in low_body and "location" in low_body):
+                raise RuntimeError(
+                    mgr.record_fatal_halt(
+                        lease,
+                        model,
+                        "UNSUPPORTED_REGION_IP",
+                        f"HTTP 400 exit IP/region unsupported across all keys — switch proxy node: {err_body[:180]}",
+                    )
+                )
             if e.code == 401 or (
                 e.code in (400, 403)
                 and (
@@ -289,32 +336,65 @@ def translate_lines(
                     or "PERMISSION_DENIED" in err_body
                     or "UNAUTHENTICATED" in err_body
                     or "ACCESS_TOKEN_TYPE_UNSUPPORTED" in err_body
+                    or "reported as leaked" in low_body
+                    or "service_disabled" in low_body
+                    or "free tier is not available" in low_body
                 )
             ):
                 mgr.record_invalid(lease, e.code, err_body)
                 last_err = f"key_invalid(key#{lease.key_index}): HTTP_{e.code}"
                 continue
-            mgr.record_transient_release(lease, f"HTTP_{e.code}")
-            if e.code in (500, 502, 503, 504):
-                time.sleep(10)
+            if e.code == 400:
+                mgr.record_transient_release(lease, f"HTTP_400_PARAM: {err_body[:120]}")
+                raise RuntimeError(f"http_400_bad_request: {err_body[:240]}")
+            if e.code in (408, 499, 500, 502, 503, 504, 529):
+                diag = mgr.record_overload(lease, f"HTTP_{e.code}: {err_body[:120]}", consec_threshold=max_overload)
+                if diag:
+                    raise RuntimeError(f"upstream_503_overload_halted: {diag}")
+                time.sleep(2)
                 last_err = f"HTTP_{e.code}: {err_body[:200]}"
                 continue
+            mgr.record_transient_release(lease, f"HTTP_{e.code}")
             content_attempts += 1
             last_err = f"HTTP_{e.code}: {err_body[:300]}"
             if content_attempts >= 2:
                 break
         except Exception as exc:
             last_err = str(exc)
+            low_err = last_err.lower()
+            if last_err.startswith(("upstream_503_overload_halted", "fatal_api_halt", "http_400_bad_request")) or "all_keys_daily" in last_err:
+                raise
             um = getattr(exc, "usage_metadata", None)
             if um is not None:
                 mgr.record_success(lease, um)
             else:
-                mgr.record_transient_release(lease, last_err)
-            if last_err.startswith("safety_") or "empty_items_refused" in last_err or "all_keys_daily" in last_err:
+                if last_err == "max_tokens_truncated":
+                    mgr.clear_overload_streak(model)
+                    mgr.record_transient_release(lease, "MAX_TOKENS")
+                elif last_err.startswith("safety_") or "empty_items_refused" in last_err:
+                    mgr.clear_overload_streak(model)
+                    mgr.record_transient_release(lease, last_err[:120])
+                elif isinstance(exc, (TimeoutError, urllib.error.URLError)) or any(
+                    k in low_err
+                    for k in ("timed out", "timeout", "remote end closed", "incompleteread", "connection", "reset by peer", "ssl", "eof occurred")
+                ):
+                    diag = mgr.record_overload(lease, f"{type(exc).__name__}: {last_err[:120]}", consec_threshold=max_overload)
+                    if diag:
+                        raise RuntimeError(f"upstream_503_overload_halted: {diag}")
+                    time.sleep(2)
+                    continue
+                else:
+                    mgr.record_transient_release(lease, last_err)
+            if last_err == "max_tokens_truncated":
+                mgr.clear_overload_streak(model)
+                content_attempts += 1
+                if cur_thinking and cur_thinking.upper() != "LOW" and content_attempts < 2:
+                    cur_thinking = "LOW"
+                    continue
+                break
+            if last_err.startswith("safety_") or "empty_items_refused" in last_err:
+                mgr.clear_overload_streak(model)
                 raise
-            if any(k in last_err.lower() for k in ("timed out", "remote end closed", "connection", "reset by peer")):
-                time.sleep(5)
-                continue
             content_attempts += 1
             if content_attempts >= 2:
                 break
@@ -402,6 +482,18 @@ def main() -> None:
         default=6,
         help="Stop wave early after N consecutive quota_429 request failures (0 disables; default 6)",
     )
+    parser.add_argument(
+        "--max-overload",
+        type=int,
+        default=4,
+        help="Stop wave immediately after N consecutive 503/timeout failures across pools (0 disables; default 4)",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=0,
+        help="Per-request HTTP read timeout in seconds (0 = auto by thinkingLevel & PT reset-surge window)",
+    )
     parser.add_argument("--chunks", nargs="*")
     args = parser.parse_args()
 
@@ -480,7 +572,17 @@ def main() -> None:
         orig_parts = [json.loads((chunks_in / c).read_text(encoding="utf-8")) for c in cnames]
         orig = [row for part in orig_parts for row in part]
         try:
-            cleaned = translate_lines(args.model, label, src_file, orig, name_map, glossary, thinking_level=args.thinking_level)
+            cleaned = translate_lines(
+                args.model,
+                label,
+                src_file,
+                orig,
+                name_map,
+                glossary,
+                thinking_level=args.thinking_level,
+                request_timeout=args.timeout,
+                max_overload=args.max_overload,
+            )
             cursor = 0
             out = []
             for g, part in zip(group, orig_parts):
@@ -515,10 +617,18 @@ def main() -> None:
                         print(f"  [SKIP] {r['chunk']} ({r['source']}): {r['error']}", flush=True)
                     else:
                         err_cnt += 1
-                        if str(r.get("error", "")).startswith("quota_429"):
+                        err_msg = str(r.get("error", ""))
+                        if err_msg.startswith("quota_429"):
                             quota_429 += 1
                             req_hit_429 = True
-                        print(f"  [ERR]  {r['chunk']} ({r['source']}): {r['error']}", flush=True)
+                        print(f"  [ERR]  {r['chunk']} ({r['source']}): {err_msg}", flush=True)
+                        if (err_msg.startswith("upstream_503_overload_halted") or err_msg.startswith("fatal_api_halt")) and not stop_event.is_set():
+                            stop_event.set()
+                            print(
+                                f"  [HALT] Global API circuit breaker tripped: {err_msg} "
+                                "(all completed chunks already saved; untouched chunks left pending).",
+                                flush=True,
+                            )
 
                 if req_refused_added:
                     merged_skip = sorted(skipped | set(newly_refused))

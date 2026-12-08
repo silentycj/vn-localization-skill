@@ -9,6 +9,7 @@ Usage:
     python key_quota_manager.py set-limit --keys-file <api_keys.txt> --key all --model gemini-4-hydrogen --rpm 5 --tpm 250000 --rpd 20 [--reserve 0] [--cap 20] [--project-group projA] [--label main]
     python key_quota_manager.py plan [--keys-file <api_keys.txt>] [--project <gt_project>] [--requests 40] [--model gemini-4-hydrogen]
     python key_quota_manager.py check-models [--keys-file <api_keys.txt>] [--model gemini-4-hydrogen]
+    python key_quota_manager.py probe [--keys-file <api_keys.txt>] [--model gemini-4-hydrogen] [--ping] [--timeout 25]
     python key_quota_manager.py reset [--keys-file <api_keys.txt>] --key all [--daily] [--cooldown]
 """
 
@@ -98,6 +99,34 @@ def next_pt_reset_info(now_utc: datetime | None = None) -> tuple[datetime, timed
     hh, rem = divmod(max(0, secs), 3600)
     mm, ss = divmod(rem, 60)
     return local_reset, delta, f"{hh:02d}h{mm:02d}m{ss:02d}s (local {local_reset.strftime('%Y-%m-%d %H:%M:%S %Z')})"
+
+
+def pt_reset_window_info(now_utc: datetime | None = None, surge_minutes: int = 120) -> dict[str, Any]:
+    """Return Pacific Time clock info and whether we are inside the 00:00-02:00 PT daily reset surge."""
+    now_pt = (now_utc or datetime.now(timezone.utc)).astimezone(PT_TZ)
+    mins_since_reset = now_pt.hour * 60 + now_pt.minute
+    in_surge = 0 <= mins_since_reset < surge_minutes
+    return {
+        "pt_time": now_pt.strftime("%Y-%m-%d %H:%M:%S %Z"),
+        "minutes_since_reset": mins_since_reset,
+        "in_reset_surge_window": in_surge,
+        "surge_window_minutes": surge_minutes,
+    }
+
+
+def probe_control_plane(raw_key: str, model: str, timeout: int = 10) -> tuple[bool, str]:
+    """Zero-RPD control-plane probe via GET /v1beta/models/<model> to distinguish network vs inference queue overload."""
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}?key={raw_key}"
+    req = urllib.request.Request(url, method="GET")
+    t0 = time.monotonic()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            _ = resp.read()
+        return True, f"HTTP 200 OK ({time.monotonic() - t0:.2f}s)"
+    except urllib.error.HTTPError as e:
+        return False, f"HTTP {e.code} ({time.monotonic() - t0:.2f}s)"
+    except Exception as exc:
+        return False, f"{type(exc).__name__}: {str(exc)[:120]}"
 
 
 def key_fingerprint(raw_key: str) -> str:
@@ -341,6 +370,10 @@ class QuotaManager:
         self.state: dict[str, Any] = {"version": 1, "keys": {}, "pools": {}}
         self._in_flight: dict[str, int] = {}
         self._in_flight_tokens: dict[str, int] = {}
+        self._overload_consec: dict[str, int] = {}
+        self._overload_pools: dict[str, set[str]] = {}
+        self._overload_halted: dict[str, str] = {}
+        self._fatal_halted: dict[str, str] = {}
         self._load_and_sync_state()
 
     @classmethod
@@ -531,6 +564,42 @@ class QuotaManager:
             "last_used_epoch": float(mrec.get("last_used_epoch", 0.0)),
         }
 
+    def is_overload_halted(self, model: str | None = None) -> str | None:
+        m = model or self.default_model
+        with self.lock:
+            return self._overload_halted.get(m)
+
+    def get_halt_reason(self, model: str | None = None) -> str | None:
+        m = model or self.default_model
+        with self.lock:
+            return self._fatal_halted.get(m) or self._overload_halted.get(m)
+
+    def clear_overload_streak(self, model: str | None = None) -> None:
+        m = model or self.default_model
+        with self.lock:
+            self._overload_consec[m] = 0
+            self._overload_pools.pop(m, None)
+
+    def record_fatal_halt(self, lease: KeyLease | None, model: str, kind: str, detail: str) -> str:
+        """Immediately halt all worker threads for global fatal errors (e.g. HTTP 404 MODEL_NOT_FOUND, 400 UNSUPPORTED_REGION_IP)."""
+        msg = f"fatal_api_halt({kind}): {detail[:260]}"
+        rw = pt_reset_window_info()
+        with self.lock:
+            if lease is not None:
+                self._release_in_flight(lease)
+                mrec = self._ensure_pool_unlocked(lease.pool_id, lease.model)
+                mrec["last_error"] = msg[:160]
+            self._fatal_halted[model] = msg
+            uh = self.state.setdefault("upstream_health", {})
+            uh[model] = {
+                "kind": kind,
+                "diagnosis": msg,
+                "updated_epoch": time.time(),
+                "pt_time": rw["pt_time"],
+            }
+            self._save_unlocked()
+        return msg
+
     def acquire(
         self,
         model: str,
@@ -543,6 +612,8 @@ class QuotaManager:
         while True:
             wait_needed: float | None = None
             with self.lock:
+                if self._fatal_halted.get(model) or self._overload_halted.get(model):
+                    return None
                 now = time.time()
                 candidates: list[tuple[tuple[float, int, float, int], dict[str, Any], dict[str, Any], str]] = []
                 soonest_ready_at: float | None = None
@@ -632,6 +703,17 @@ class QuotaManager:
             mrec["consec_429_idle"] = 0
             mrec["cool_until"] = 0.0
             mrec["last_error"] = ""
+            self._overload_consec[lease.model] = 0
+            self._overload_pools.pop(lease.model, None)
+            self._overload_halted.pop(lease.model, None)
+            uh = self.state.get("upstream_health")
+            if isinstance(uh, dict) and lease.model in uh:
+                uh[lease.model] = {
+                    "kind": "HEALTHY",
+                    "diagnosis": "",
+                    "updated_epoch": now,
+                    "pt_time": pt_reset_window_info()["pt_time"],
+                }
 
             um = usage_metadata or {}
             pt = int(um.get("promptTokenCount", 0) or 0)
@@ -695,14 +777,23 @@ class QuotaManager:
         return parsed
 
     def record_invalid(self, lease: KeyLease, code: int, err_body: str) -> None:
+        low = err_body.lower()
+        if "leaked" in low:
+            sub_tag = "LEAKED_KEY"
+        elif "service_disabled" in low:
+            sub_tag = "SERVICE_DISABLED"
+        elif "free tier is not available" in low:
+            sub_tag = "FREE_TIER_UNAVAILABLE"
+        else:
+            sub_tag = "key invalid/denied"
         with self.lock:
             self._release_in_flight(lease)
             krec = self.state["keys"].get(lease.key_id)
             if krec is not None:
                 krec["invalid"] = True
-                krec["invalid_reason"] = f"HTTP_{code}: {err_body[:160]}"
+                krec["invalid_reason"] = f"HTTP_{code} ({sub_tag}): {err_body[:160]}"
             mrec = self._ensure_pool_unlocked(lease.pool_id, lease.model)
-            mrec["last_error"] = f"HTTP_{code} key invalid/denied"
+            mrec["last_error"] = f"HTTP_{code} {sub_tag}"
             self._save_unlocked()
 
     def record_transient_release(self, lease: KeyLease, reason: str = "") -> None:
@@ -712,6 +803,98 @@ class QuotaManager:
                 mrec = self._ensure_pool_unlocked(lease.pool_id, lease.model)
                 mrec["last_error"] = reason[:160]
                 self._save_unlocked()
+
+    def record_overload(
+        self,
+        lease: KeyLease,
+        reason: str,
+        cool_s: float = 15.0,
+        consec_threshold: int = 4,
+        pool_threshold: int = 3,
+        control_probe_fn=probe_control_plane,
+        now_utc: datetime | None = None,
+    ) -> str | None:
+        """Record a 503/5xx/queue-timeout event; trip global overload halt once multiple pools stall consecutively."""
+        should_diagnose = False
+        pool_cnt = 0
+        with self.lock:
+            self._release_in_flight(lease)
+            now = time.time()
+            mrec = self._ensure_pool_unlocked(lease.pool_id, lease.model)
+            mrec["last_error"] = reason[:160]
+            mrec["cool_until"] = max(float(mrec.get("cool_until", 0.0)), now + cool_s)
+
+            if self._overload_halted.get(lease.model):
+                self._save_unlocked()
+                return self._overload_halted[lease.model]
+
+            consec = self._overload_consec.get(lease.model, 0) + 1
+            self._overload_consec[lease.model] = consec
+            pools = self._overload_pools.setdefault(lease.model, set())
+            pools.add(lease.pool_id)
+            pool_cnt = len(pools)
+
+            active_pools: set[str] = set()
+            for spec in self.specs:
+                krec = self.state["keys"][spec["key_id"]]
+                if not krec.get("enabled", True) or krec.get("invalid", False):
+                    continue
+                pid = krec["pool_id"]
+                if pid in active_pools:
+                    continue
+                pmrec = self._ensure_pool_unlocked(pid, lease.model)
+                b = self._effective_budget(krec, pmrec, pid)
+                if b["remaining_rpd"] > 0:
+                    active_pools.add(pid)
+            active_cnt = max(1, len(active_pools))
+            eff_pools = min(pool_threshold, active_cnt)
+            eff_consec = min(consec_threshold, max(2, active_cnt))
+
+            if consec_threshold > 0 and (
+                (consec >= eff_consec and pool_cnt >= eff_pools)
+                or consec >= consec_threshold + 1
+            ):
+                should_diagnose = True
+            self._save_unlocked()
+
+        if not should_diagnose:
+            return None
+
+        ctrl_ok, ctrl_msg = control_probe_fn(lease.key, lease.model, 10)
+        rw = pt_reset_window_info(now_utc=now_utc)
+        if ctrl_ok and rw["in_reset_surge_window"]:
+            kind = "DAILY_RESET_SURGE_OVERLOAD"
+            diag = (
+                f"{kind}: Google AI Studio free-tier `{lease.model}` inference queue is globally overloaded "
+                f"during the 00:00-02:00 PT daily reset surge ({rw['pt_time']}, +{rw['minutes_since_reset']}m after reset; "
+                f"{pool_cnt} distinct pool(s) hit 503/timeout while control-plane GET /v1beta/models returned {ctrl_msg}). "
+                "Stop retrying to avoid silent upstream RPD deduction; wait past the surge window or ask the user before switching to IDE quota."
+            )
+        elif ctrl_ok:
+            kind = "UPSTREAM_503_QUEUE_OVERLOAD"
+            diag = (
+                f"{kind}: Google AI Studio `{lease.model}` inference backend is globally overloaded "
+                f"({pool_cnt} distinct pool(s) hit 503/timeout consecutively while control-plane GET /v1beta/models returned {ctrl_msg}). "
+                "Stop retrying to avoid silent upstream RPD deduction; wait for recovery or ask the user before switching to IDE quota."
+            )
+        else:
+            kind = "NETWORK_OR_ENDPOINT_UNREACHABLE"
+            diag = (
+                f"{kind}: Both generateContent and control-plane GET /v1beta/models failed "
+                f"({ctrl_msg}; last={reason[:120]}). Check local network/proxy connectivity before retrying."
+            )
+
+        with self.lock:
+            self._overload_halted[lease.model] = diag
+            uh = self.state.setdefault("upstream_health", {})
+            uh[lease.model] = {
+                "kind": kind,
+                "diagnosis": diag,
+                "updated_epoch": time.time(),
+                "pt_time": rw["pt_time"],
+            }
+            self._save_unlocked()
+        return diag
 
     def total_remaining_rpd(self, model: str | None = None) -> int:
         m = model or self.default_model
@@ -954,13 +1137,24 @@ def _matches_key_selector(target: str, spec: dict[str, Any], krec: dict[str, Any
 
 def format_status_report(mgr: QuotaManager, model: str) -> str:
     _, _, reset_str = next_pt_reset_info()
+    rw = pt_reset_window_info()
     rows = mgr.get_snapshot(model)
     preset = default_limits_for_model(model)
+    surge_note = (
+        f" | [Reset Surge Window: ACTIVE 00:00-02:00 PT, +{rw['minutes_since_reset']}m]"
+        if rw["in_reset_surge_window"]
+        else ""
+    )
     lines = [
-        f"Model: {model} | PT Date: {pt_today_str()} | Next Reset: {reset_str}",
+        f"Model: {model} | PT Date: {pt_today_str()} | Next Reset: {reset_str}{surge_note}",
         f"Reference Free Tier: {preset['rpm']} RPM | {preset['tpm']:,} TPM | {preset['rpd']} RPD ({preset['notes']})",
         f"State file: {mgr.state_path}",
     ]
+    uh = mgr.state.get("upstream_health", {}).get(model) if isinstance(mgr.state.get("upstream_health"), dict) else None
+    if isinstance(uh, dict) and uh.get("kind") and uh.get("kind") != "HEALTHY":
+        age_s = time.time() - float(uh.get("updated_epoch", 0.0) or 0.0)
+        if 0 <= age_s <= 1800:
+            lines.append(f"[Upstream Health Warning ({int(age_s)}s ago)] {uh.get('diagnosis', uh.get('kind'))}")
     if not rows:
         lines.append("No API keys configured yet. Pass --keys-file <api_keys.txt> or set GEMINI_API_KEYS.")
         return "\n".join(lines)
@@ -1013,6 +1207,66 @@ def check_models_zero_cost(mgr: QuotaManager, target_model: str) -> None:
             print(f"  [ERR] #{spec['index']} {spec['masked']}: {exc}")
 
 
+def probe_upstream_health(mgr: QuotaManager, target_model: str, do_ping: bool = False, timeout: int = 25) -> None:
+    """Inspect control-plane reachability (0 RPD) and optionally test 1 minimal generateContent ping (1 RPD)."""
+    rw = pt_reset_window_info()
+    print(
+        f"Upstream Health Probe (`{target_model}`) | PT: {rw['pt_time']} | "
+        f"Reset Surge Window (00:00-02:00 PT): {'ACTIVE (+%dm)' % rw['minutes_since_reset'] if rw['in_reset_surge_window'] else 'inactive'}"
+    )
+    rows = mgr.get_snapshot(target_model)
+    chosen_spec = None
+    for r in rows:
+        if r["status"] not in ("DISABLED", "INVALID") and r["remaining_rpd"] > 0:
+            chosen_spec = mgr.spec_by_id.get(r["key_id"])
+            break
+    if chosen_spec is None:
+        print("Verdict: NO_ELIGIBLE_KEYS (all keys disabled, invalid, or 0 remaining RPD today).")
+        return
+
+    ctrl_ok, ctrl_msg = probe_control_plane(chosen_spec["key"], target_model, timeout=min(15, timeout))
+    print(f"  Control plane (GET /v1beta/models/{target_model}, 0 RPD) via #{chosen_spec['index']} {chosen_spec['masked']}: {'OK' if ctrl_ok else 'FAIL'} — {ctrl_msg}")
+    if not ctrl_ok:
+        print("Verdict: NETWORK_OR_ENDPOINT_UNREACHABLE (check local network/proxy or key validity).")
+        return
+    if not do_ping:
+        if rw["in_reset_surge_window"]:
+            print("Verdict: CONTROL_PLANE_OK (currently inside 00:00-02:00 PT reset surge; pass --ping to test 1 minimal generateContent call before launching a full wave).")
+        else:
+            print("Verdict: CONTROL_PLANE_OK (0 RPD spent; pass --ping to verify generateContent inference latency).")
+        return
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{target_model}:generateContent?key={chosen_spec['key']}"
+    body = json.dumps({"contents": [{"role": "user", "parts": [{"text": "ping"}]}]}).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+    t0 = time.monotonic()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            _ = resp.read()
+        print(f"  Data plane (POST :generateContent, 1 RPD): OK in {time.monotonic() - t0:.2f}s")
+        print("Verdict: HEALTHY (inference queue responsive; safe to launch wave).")
+    except urllib.error.HTTPError as e:
+        ebody = e.read().decode("utf-8", errors="replace")[:260]
+        dt = time.monotonic() - t0
+        print(f"  Data plane (POST :generateContent): HTTP {e.code} in {dt:.2f}s | {ebody}")
+        if e.code in (408, 499, 500, 502, 503, 504, 529):
+            kind = "DAILY_RESET_SURGE_OVERLOAD" if rw["in_reset_surge_window"] else "UPSTREAM_503_QUEUE_OVERLOAD"
+            print(f"Verdict: {kind} — DO NOT retry wave; wait past peak or ask user before switching to IDE quota.")
+        elif e.code == 429:
+            print("Verdict: QUOTA_429 — key/project rate-limited or daily exhausted.")
+        elif e.code == 404:
+            print("Verdict: MODEL_NOT_FOUND — check model name via check-models.")
+        elif e.code == 400 and "location is not supported" in ebody.lower():
+            print("Verdict: UNSUPPORTED_REGION_IP — switch proxy/exit node.")
+        else:
+            print(f"Verdict: HTTP_{e.code}_ERROR")
+    except Exception as exc:
+        dt = time.monotonic() - t0
+        print(f"  Data plane (POST :generateContent): {type(exc).__name__} in {dt:.2f}s — {exc}")
+        kind = "DAILY_RESET_SURGE_OVERLOAD" if rw["in_reset_surge_window"] else "UPSTREAM_503_QUEUE_OVERLOAD"
+        print(f"Verdict: {kind} (control plane healthy, inference queue hung/timed out) — DO NOT retry wave.")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Manage Google AI Studio per-key & per-project quotas")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1050,6 +1304,11 @@ def main() -> None:
 
     p_chk = sub.add_parser("check-models", help="Check key validity & model availability without spending generateContent RPD")
     add_common(p_chk)
+
+    p_prb = sub.add_parser("probe", help="Check PT reset-surge window, control-plane reachability (0 RPD), and optional --ping inference health (1 RPD)")
+    add_common(p_prb)
+    p_prb.add_argument("--ping", action="store_true", help="Also send 1 minimal generateContent ping (costs 1 RPD) to detect 503/queue hang")
+    p_prb.add_argument("--timeout", type=int, default=25, help="Timeout in seconds for ping probe (default 25)")
 
     p_rst = sub.add_parser("reset", help="Reset cooldown, invalid flag, or daily counters")
     add_common(p_rst)
@@ -1130,6 +1389,8 @@ def main() -> None:
             print(f"  [SHORTFALL] {plan['shortfall']} req(s) cannot finish today; reset in {reset_str}.")
     elif args.cmd == "check-models":
         check_models_zero_cost(mgr, args.model)
+    elif args.cmd == "probe":
+        probe_upstream_health(mgr, args.model, do_ping=args.ping, timeout=args.timeout)
     elif args.cmd == "reset":
         changed = mgr.reset_keys(
             args.key,

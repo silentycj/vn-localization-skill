@@ -4,6 +4,25 @@ All notable changes to the **vn-localization** skill are documented in this file
 
 ---
 
+## [1.2.11] - 2026-12-08
+
+### Added & Improved
+- **Smart Global `503` / Reset-Surge Overload Detector & Fast Circuit Breaker (`scripts/key_quota_manager.py`, `scripts/api_translate_wave.py`, `scripts/api_retry_blocked.py`)**:
+  - Added Pacific Time reset-surge window detection (`pt_reset_window_info`: `00:00–02:00 PT`, i.e., `16:00–18:00` Beijing PST / `15:00–17:00` PDT) and zero-RPD control-plane probe (`probe_control_plane` via `GET /v1beta/models/<model>`) in `key_quota_manager.py`.
+  - Added `QuotaManager.record_overload` (`--max-overload`, default `4`): applies short `15s` per-pool cooldowns on `HTTP 408/499/500/502/503/504/529`, `TimeoutError`, `RemoteDisconnected`, `IncompleteRead`, and `SSLError`, and once `>= 3` distinct pools fail consecutively, compares control-plane reachability against `generateContent` failure to classify **`DAILY_RESET_SURGE_OVERLOAD`** (Google AI Studio free-tier `gemini-4-hydrogen` inference queue saturated during daily reset peak), **`UPSTREAM_503_QUEUE_OVERLOAD`**, or **`NETWORK_OR_ENDPOINT_UNREACHABLE`**—halting the entire wave immediately without retrying remaining keys or burning silent upstream RPD.
+  - Added `key_quota_manager.py probe [--ping] [--timeout 25]` CLI subcommand and surfaced active reset-surge window & recent `[Upstream Health Warning]` in `key_quota_manager.py status`.
+  - Added adaptive per-request HTTP read timeout (`--timeout 0` auto: `75s` for `LOW`, `120s` for `MEDIUM`, `180s` for `HIGH`, capped at `90s` during the `00:00–02:00 PT` reset surge) instead of hardcoded `240s` stalls across all thinking levels.
+- **Complete 12-Class External API Fault Intelligence & Auto-Heal (`scripts/key_quota_manager.py`, `scripts/api_translate_wave.py`, `SKILL.md`, `README.md`)**:
+  - Added immediate global fatal halt (`record_fatal_halt`) for `HTTP 404` (`MODEL_NOT_FOUND`) and `HTTP 400` unsupported exit IP (`UNSUPPORTED_REGION_IP`), fast fail on parameter `HTTP 400` (`http_400_bad_request`), and richer `HTTP 403` invalidation sub-reasons (`LEAKED_KEY`, `SERVICE_DISABLED`, `FREE_TIER_UNAVAILABLE`).
+  - Added `RECITATION` and `IMAGE_SAFETY` to safety `finishReason` handling, and automatic **`MAX_TOKENS` output-truncation recovery** (detects `finishReason == "MAX_TOKENS"` before `json.loads`, steps down `thinkingLevel -> LOW`, and retries once cleanly).
+  - Reset `503` overload streak on fast content-safety / `MAX_TOKENS` responses so content refusals never trigger false `503` overload halts.
+
+### Fixed
+- **Prevented `503`/Timeout Single Lines From Being Misclassified as `hard_blocked` (`scripts/api_retry_blocked.py`)**:
+  - Added `_is_non_content_halt_or_transient` so `HTTP 5xx`/`503`, timeouts, `RemoteDisconnected`, `IncompleteRead`, and global halt errors never bisect batches in `--dedup --strategy binary` mode and never permanently tag `len == 1` slices as `hard_blocked`.
+
+---
+
 ## [1.2.10] - 2026-12-07
 
 ### Fixed & Improved
